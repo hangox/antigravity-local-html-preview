@@ -46,7 +46,7 @@ import {
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.1.0';
+const SERVER_VERSION = '2.2.0';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 

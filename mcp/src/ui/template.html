@@ -551,29 +551,94 @@
     }
 
     .source-meta {
-      padding: 6px 10px;
+      padding: 5px 10px;
       border-bottom: 1px solid var(--lhp-border);
       background: var(--lhp-card);
       font-size: 11px;
       color: var(--lhp-muted);
-      font-family: var(--lhp-mono);
       display: flex;
+      align-items: center;
       justify-content: space-between;
       gap: 8px;
+      flex-wrap: wrap;
     }
 
-    .source-code {
-      flex: 1;
-      margin: 0;
-      padding: 12px;
-      overflow: auto;
+    .source-meta-info {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1 1 200px;
       font-family: var(--lhp-mono);
-      font-size: 11.5px;
-      line-height: 1.5;
-      tab-size: 2;
-      white-space: pre;
-      color: var(--lhp-fg);
-      user-select: text;
+    }
+
+    #source-path-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    #source-size-label {
+      flex-shrink: 0;
+      opacity: 0.85;
+    }
+
+    .source-meta-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .source-editor-host {
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+      background: var(--lhp-bg);
+    }
+
+    .cm-lhp-plus-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 15px;
+      height: 15px;
+      border-radius: 999px;
+      background: var(--lhp-primary);
+      color: var(--lhp-primary-fg);
+      font-family: var(--lhp-font);
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1;
+      opacity: 0;
+      transform: scale(0.88);
+      transition: opacity 0.12s ease, transform 0.12s ease;
+    }
+
+    .cm-lhp-comment-gutter .cm-gutterElement:hover .cm-lhp-plus-btn,
+    .cm-lhp-comment-gutter .cm-activeLineGutter .cm-lhp-plus-btn {
+      opacity: 0.92;
+      transform: scale(1);
+    }
+
+    .cm-lhp-comment-gutter .cm-activeLineGutter .cm-lhp-plus-btn {
+      opacity: 0.52;
+    }
+
+    .cm-lhp-comment-gutter .cm-activeLineGutter:hover .cm-lhp-plus-btn {
+      opacity: 1;
+    }
+
+    .cm-lhp-annotated-line {
+      background-color: rgba(245, 158, 11, 0.12) !important;
+      box-shadow: inset 3px 0 0 #d97706;
+    }
+
+    .cm-lhp-pulse-line {
+      background-color: rgba(2, 132, 199, 0.22) !important;
+      box-shadow: inset 3px 0 0 #0284c7;
+      transition: background-color 0.25s ease;
     }
 
     .empty-state {
@@ -999,10 +1064,20 @@
 
         <div id="source-view" class="source-view">
           <div class="source-meta">
-            <span id="source-path-label">-</span>
-            <span id="source-size-label">-</span>
+            <div class="source-meta-info">
+              <span id="source-path-label">-</span>
+              <span id="source-size-label">-</span>
+            </div>
+            <div class="source-meta-actions">
+              <button id="source-search-btn" class="btn" type="button" title="在源码中查找 (⌘/Ctrl+F)">查找</button>
+              <label id="source-wrap-label" class="toggle-pill on" title="切换长行自动换行">
+                <input id="source-wrap-checkbox" type="checkbox" checked />
+                <span>换行</span>
+              </label>
+              <button id="source-copy-btn" class="btn" type="button" title="复制完整 HTML 源码">复制源码</button>
+            </div>
           </div>
-          <pre id="source-code" class="source-code"></pre>
+          <div id="source-editor-host" class="source-editor-host"></div>
         </div>
 
         <div id="empty-state" class="empty-state hidden">

@@ -5,6 +5,7 @@ import {
   type McpUiHostCapabilities,
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
+import { SourceViewer } from './source-viewer.ts';
 
 interface HtmlFileRecord {
   path: string;
@@ -132,7 +133,11 @@ const els = {
   sourceView: document.getElementById('source-view') as HTMLDivElement,
   sourcePathLabel: document.getElementById('source-path-label') as HTMLSpanElement,
   sourceSizeLabel: document.getElementById('source-size-label') as HTMLSpanElement,
-  sourceCode: document.getElementById('source-code') as HTMLPreElement,
+  sourceSearchBtn: document.getElementById('source-search-btn') as HTMLButtonElement,
+  sourceWrapLabel: document.getElementById('source-wrap-label') as HTMLLabelElement,
+  sourceWrapCheckbox: document.getElementById('source-wrap-checkbox') as HTMLInputElement,
+  sourceCopyBtn: document.getElementById('source-copy-btn') as HTMLButtonElement,
+  sourceEditorHost: document.getElementById('source-editor-host') as HTMLDivElement,
   emptyState: document.getElementById('empty-state') as HTMLDivElement,
   annotationDrawer: document.getElementById('annotation-drawer') as HTMLElement,
   annotationDrawerCloseBtn: document.getElementById('annotation-drawer-close-btn') as HTMLButtonElement,
@@ -212,7 +217,38 @@ const appState = {
 
 const pendingScrollWaiters = new Map<string, (pos: { x: number; y: number }) => void>();
 
-const app = new App({ name: 'Local HTML Preview', version: '2.1.0' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.2.0' }, {});
+
+const sourceViewer = new SourceViewer({
+  parent: els.sourceEditorHost,
+  theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
+  wordWrap: true,
+  onSelectionChange: (payload) => {
+    if (appState.viewMode !== 'source' || !appState.currentFile) return;
+    showSelectionCapsule({
+      isIframeCoord: false,
+      rect: payload.rect,
+      draft: payload.draft,
+    });
+  },
+  onSelectionClear: () => {
+    if (appState.viewMode === 'source') {
+      hideSelectionCapsule();
+    }
+  },
+  onCommentTrigger: (payload) => {
+    if (appState.viewMode !== 'source' || !appState.currentFile) return;
+    openAnnotationPopover(payload.draft, payload.rect, false);
+  },
+  onShortcut: (action, payload) => {
+    if (appState.viewMode !== 'source' || !appState.currentFile) return;
+    if (action === 'comment') {
+      openAnnotationPopover(payload.draft, payload.rect, false);
+    } else {
+      void triggerQuoteAction(payload.draft);
+    }
+  },
+});
 
 function setStatus(text: string, tone: '' | 'error' | 'ok' = ''): void {
   els.statusChip.textContent = text;
@@ -223,6 +259,7 @@ function applyHostContext(ctx: McpUiHostContext | undefined): void {
   if (!ctx) return;
   if (ctx.theme) {
     applyDocumentTheme(ctx.theme);
+    sourceViewer.setTheme(ctx.theme === 'dark' ? 'dark' : 'light');
   }
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
@@ -375,7 +412,7 @@ async function captureIframeScrollAsync(): Promise<{ x: number; y: number } | nu
   });
 }
 
-function syncAnnotationsToIframe(): void {
+function syncAnnotationsToViews(): void {
   const currentPath = appState.currentFile?.path || '';
   const scoped = currentPath
     ? appState.annotations.items.filter((it) => it.filePath === currentPath)
@@ -389,6 +426,14 @@ function syncAnnotationsToIframe(): void {
     comment: it.comment || it.selection || '',
   }));
   postToPreviewIframe('lhp:sync-annotations', { items: payloadItems });
+
+  const sourceRanges = scoped
+    .filter((it) => it.kind === 'source' && it.startLine > 0)
+    .map((it) => ({
+      startLine: it.startLine,
+      endLine: it.endLine || it.startLine,
+    }));
+  sourceViewer.syncAnnotations(sourceRanges);
 }
 
 function computeOverlayPosition(
@@ -581,6 +626,7 @@ function renderAnnotationDrawer(): void {
         }
         if (item.kind === 'source') {
           await setViewMode('source');
+          sourceViewer.highlightLines(item.startLine, item.endLine);
           setStatus(`源码定位：L${item.startLine}-L${item.endLine}`);
           return;
         }
@@ -613,7 +659,7 @@ function renderAnnotationDrawer(): void {
     deleteBtn.addEventListener('click', async () => {
       appState.annotations.items = appState.annotations.items.filter((it) => it.id !== item.id);
       renderAnnotationDrawer();
-      syncAnnotationsToIframe();
+      syncAnnotationsToViews();
       await syncContextPillsToHost();
       setStatus('已从 AGY 待发送列表移除', 'ok');
     });
@@ -715,7 +761,7 @@ async function addDraftItem(draft: AnnotationDraft, mode: 'comment' | 'quote', c
 
   appState.annotations.items.push(item);
   renderAnnotationDrawer();
-  syncAnnotationsToIframe();
+  syncAnnotationsToViews();
   await syncContextPillsToHost();
 
   if (appState.hostCapabilities?.updateModelContext) {
@@ -743,7 +789,7 @@ async function submitAnnotationPopover(): Promise<void> {
     }
     closeAnnotationPopover();
     renderAnnotationDrawer();
-    syncAnnotationsToIframe();
+    syncAnnotationsToViews();
     await syncContextPillsToHost();
     setStatus('已更新批注并同步到输入框', 'ok');
     return;
@@ -1125,9 +1171,11 @@ async function loadFileViewerResource(
 async function loadSourceForCurrentFile(): Promise<void> {
   if (!appState.currentFile) return;
   if (appState.surfaceMode === 'file_viewer' && appState.fileViewerMeta && !appState.fileViewerMeta.resolvedPath) {
+    const raw = appState.fileViewerMeta.inlineHtml;
     els.sourcePathLabel.textContent = appState.fileViewerMeta.name;
-    els.sourceSizeLabel.textContent = formatBytes(new TextEncoder().encode(appState.fileViewerMeta.inlineHtml).byteLength);
-    els.sourceCode.textContent = appState.fileViewerMeta.inlineHtml;
+    els.sourceSizeLabel.textContent = formatBytes(new TextEncoder().encode(raw).byteLength);
+    sourceViewer.setContent(raw);
+    syncAnnotationsToViews();
     return;
   }
   try {
@@ -1137,9 +1185,10 @@ async function loadSourceForCurrentFile(): Promise<void> {
     );
     els.sourcePathLabel.textContent = data.filePath;
     els.sourceSizeLabel.textContent = `${formatBytes(data.size)}${data.truncated ? ' (已截断前 1.5MB)' : ''}`;
-    els.sourceCode.textContent = data.content || '';
+    sourceViewer.setContent(data.content || '');
+    syncAnnotationsToViews();
   } catch (err) {
-    els.sourceCode.textContent = `读取源码失败: ${err instanceof Error ? err.message : String(err)}`;
+    sourceViewer.setContent(`<!-- 读取源码失败: ${err instanceof Error ? err.message : String(err)} -->`);
   }
 }
 
@@ -1269,52 +1318,6 @@ async function runScan(customPath = ''): Promise<void> {
   }
 }
 
-function inspectSourceSelection(): void {
-  if (appState.viewMode !== 'source' || !appState.currentFile) return;
-  const sel = window.getSelection();
-  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-    hideSelectionCapsule();
-    return;
-  }
-  const range = sel.getRangeAt(0);
-  if (!els.sourceCode.contains(range.commonAncestorContainer)) {
-    return;
-  }
-  const selectedText = sel.toString();
-  if (!selectedText.trim()) {
-    hideSelectionCapsule();
-    return;
-  }
-  const rect = range.getBoundingClientRect();
-  if (rect.width <= 0 && rect.height <= 0) return;
-
-  const preRange = document.createRange();
-  preRange.selectNodeContents(els.sourceCode);
-  preRange.setEnd(range.startContainer, range.startOffset);
-  const beforeText = preRange.toString();
-  const startLine = beforeText.split('\n').length;
-  const spanLines = selectedText.split('\n').length - 1;
-  const endLine = startLine + Math.max(0, spanLines);
-
-  showSelectionCapsule({
-    isIframeCoord: false,
-    rect: {
-      left: rect.left,
-      top: rect.top,
-      right: rect.right,
-      bottom: rect.bottom,
-      width: rect.width,
-      height: rect.height,
-    },
-    draft: {
-      kind: 'source',
-      quote: selectedText.trim(),
-      startLine,
-      endLine,
-    },
-  });
-}
-
 // 1. 先注册 MCP App 生命周期回调（必须在 connect() 之前）
 app.ontoolinput = (params) => {
   const args = params?.arguments as { file?: FileViewerInput } | undefined;
@@ -1349,7 +1352,7 @@ els.iframe.addEventListener('load', () => {
     postToPreviewIframe('lhp:scroll-to', pos);
   }
   postToPreviewIframe('lhp:set-pick-mode', { enabled: appState.pickMode });
-  syncAnnotationsToIframe();
+  syncAnnotationsToViews();
 });
 
 window.addEventListener('message', (event) => {
@@ -1479,7 +1482,7 @@ els.clearAnnotationsBtn.addEventListener('click', async () => {
   if (appState.annotations.items.length === 0) return;
   appState.annotations.items = [];
   renderAnnotationDrawer();
-  syncAnnotationsToIframe();
+  syncAnnotationsToViews();
   await syncContextPillsToHost();
   setStatus('已清空所有待发送批注与引用', 'ok');
 });
@@ -1500,7 +1503,7 @@ els.sendAnnotationsBtn.addEventListener('click', async () => {
     }
     appState.annotations.items = [];
     renderAnnotationDrawer();
-    syncAnnotationsToIframe();
+    syncAnnotationsToViews();
     await syncContextPillsToHost();
     toggleAnnotationDrawer(false);
     setStatus('已将全部批注直接发送给 AGY', 'ok');
@@ -1633,9 +1636,32 @@ els.openExternalBtn.addEventListener('click', async () => {
   }
 });
 
-els.sourceCode.addEventListener('mouseup', () => setTimeout(inspectSourceSelection, 20));
-els.sourceCode.addEventListener('keyup', () => setTimeout(inspectSourceSelection, 20));
-els.sourceCode.addEventListener('scroll', () => hideSelectionCapsule());
+els.sourceSearchBtn.addEventListener('click', () => {
+  sourceViewer.openSearch();
+});
+
+els.sourceWrapCheckbox.addEventListener('change', (e) => {
+  const checked = Boolean((e.target as HTMLInputElement).checked);
+  els.sourceWrapLabel.classList.toggle('on', checked);
+  sourceViewer.setWordWrap(checked);
+});
+
+els.sourceCopyBtn.addEventListener('click', async () => {
+  const content = sourceViewer.getContent();
+  if (!content) return;
+  try {
+    await navigator.clipboard.writeText(content);
+    const orig = els.sourceCopyBtn.textContent;
+    els.sourceCopyBtn.textContent = '已复制';
+    setStatus('已复制完整 HTML 源码', 'ok');
+    setTimeout(() => {
+      els.sourceCopyBtn.textContent = orig;
+    }, 1400);
+  } catch {
+    setStatus('剪贴板不可用，请从编辑器选区复制', 'error');
+  }
+});
+
 els.previewScroll.addEventListener('scroll', () => hideSelectionCapsule());
 
 window.addEventListener('keydown', (e) => {

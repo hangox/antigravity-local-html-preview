@@ -276,10 +276,17 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(uiContent.mimeType).toBe('text/html;profile=mcp-app');
       expect('text' in uiContent && uiContent.text).toBeTruthy();
       const uiText = 'text' in uiContent ? uiContent.text : '';
+      expect(Buffer.byteLength(uiText, 'utf-8')).toBeLessThan(10 * 1024 * 1024);
       expect(uiText).toContain('updateModelContext');
       expect(uiText).toContain('readServerResource');
       expect(uiText).toContain('app_resolve_file_by_content');
       expect(uiText).toContain('app_stage_inline_html');
+      expect(uiText).toContain('source-editor-host');
+      expect(uiText).toContain('source-search-btn');
+      expect(uiText).toContain('source-wrap-checkbox');
+      expect(uiText).toContain('source-copy-btn');
+      expect(uiText).toContain('cm-lhp-annotated-line');
+      expect(uiText).toContain('cm-lhp-comment-gutter');
       expect(uiText).toContain('Comment');
       expect(uiText).toContain('Quote');
 
