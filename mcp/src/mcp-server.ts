@@ -1,0 +1,659 @@
+/**
+ * Local HTML Preview MCP Server
+ * - 通过 stdio 提供 MCP 工具与 ui://local-html-preview/app.html MCP App 视图资源
+ * - 内置只监听 127.0.0.1 的静态预览 HTTP 服务（/site/<mountId>/...），并通过 CSP frameDomains/connectDomains 授权
+ * - 严禁向 stdout 写入任何非 MCP JSON-RPC 的日志，所有日志统一走 console.error（stderr）
+ */
+
+import {
+  RESOURCE_MIME_TYPE,
+  registerAppResource,
+  registerAppTool,
+} from '@modelcontextprotocol/ext-apps/server';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import {
+  MAX_RECENT_FILES,
+  MAX_RECENT_ROOTS,
+  enrichFileWithMount,
+  loadPersistedState,
+  openInExternalBrowser,
+  pushRecentUnique,
+  savePersistedState,
+  startPreviewHttpServer,
+  validateTargetFilePath,
+  type EnrichedHtmlFile,
+  type PersistedState,
+  type PreviewHttpHandle,
+} from './preview-http.ts';
+import {
+  buildHtmlFileRecord,
+  computePreviewFingerprint,
+  isHtmlFilename,
+  isPathAllowed,
+  readHtmlSourceSafely,
+  resolveInputPath,
+  resolveRealPathSafely,
+  scanHtmlFiles,
+  toPosixRelativePath,
+} from './scanner.ts';
+
+const SERVER_NAME = 'local-html-preview';
+const SERVER_VERSION = '2.0.0';
+const APP_URI = 'ui://local-html-preview/app.html';
+const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
+
+/** 解析命令行 --data-dir 参数 */
+function parseDataDirArg(argv: string[]): string {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--data-dir' && i + 1 < argv.length && argv[i + 1].trim()) {
+      return resolve(argv[i + 1].trim());
+    }
+    if (arg.startsWith('--data-dir=')) {
+      const val = arg.slice('--data-dir='.length).trim();
+      if (val) {
+        return resolve(val);
+      }
+    }
+  }
+  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'local-html-preview');
+}
+
+/** 定位构建后的 dist/ui.html（优先环境变量 LHP_APP_HTML 便于开发热迭代） */
+function resolveUiHtmlPath(): string {
+  const envPath = process.env.LHP_APP_HTML?.trim();
+  if (envPath && existsSync(envPath)) {
+    return envPath;
+  }
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(currentDir, 'ui.html'),
+    join(currentDir, '..', 'dist', 'ui.html'),
+    join(currentDir, '..', '..', 'dist', 'ui.html'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return join(currentDir, '..', 'dist', 'ui.html');
+}
+
+export interface PreviewSessionOptions {
+  dataDir?: string;
+  uiHtmlPath?: string;
+  previewPort?: number;
+  previewToken?: string;
+  openExternalFn?: (absFilePath: string) => Promise<void>;
+}
+
+export interface PreviewMcpRuntime {
+  server: McpServer;
+  previewHttp: PreviewHttpHandle;
+  close: () => Promise<void>;
+}
+
+/** 创建 MCP Server 与内置静态预览服务 */
+export async function createPreviewMcpRuntime(
+  options: PreviewSessionOptions = {}
+): Promise<PreviewMcpRuntime> {
+  const dataDir =
+    options.dataDir ??
+    join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'local-html-preview');
+  const statePath = join(dataDir, 'state.json');
+  const uiHtmlPath = options.uiHtmlPath ?? resolveUiHtmlPath();
+  const openExternal = options.openExternalFn ?? openInExternalBrowser;
+
+  const previewHttp = await startPreviewHttpServer({
+    port: options.previewPort ?? 0,
+    token: options.previewToken,
+  });
+
+  let state: PersistedState = loadPersistedState(statePath);
+
+  const server = new McpServer(
+    { name: SERVER_NAME, version: SERVER_VERSION },
+    { capabilities: { resources: {}, tools: {} } }
+  );
+
+  /** 安全读取客户端声明的工作区根目录（不支持或失败时回退空数组） */
+  async function getClientRootPaths(): Promise<string[]> {
+    try {
+      const caps = server.server.getClientCapabilities();
+      if (!caps?.roots) {
+        return [];
+      }
+      const res = await server.server.listRoots();
+      const roots = Array.isArray(res?.roots) ? res.roots : [];
+      const paths: string[] = [];
+      for (const r of roots) {
+        const resolved = typeof r?.uri === 'string' ? resolveInputPath(r.uri) : null;
+        if (resolved && isPathAllowed(resolved) && existsSync(resolved)) {
+          try {
+            if (statSync(resolved).isDirectory() && !paths.includes(resolved)) {
+              paths.push(resolved);
+            }
+          } catch {
+            // 忽略不可访问根目录
+          }
+        }
+      }
+      return paths;
+    } catch {
+      return [];
+    }
+  }
+
+  /** 汇总客户端工作区根目录与历史记住目录 */
+  async function collectKnownRoots(extraDirs: string[] = []): Promise<string[]> {
+    const rootSet = new Set<string>();
+    const pushDir = (raw: string) => {
+      const resolved = resolveInputPath(raw);
+      if (!resolved || !isPathAllowed(resolved) || !existsSync(resolved)) {
+        return;
+      }
+      try {
+        if (statSync(resolved).isDirectory()) {
+          rootSet.add(resolved);
+        }
+      } catch {
+        // 忽略无效目录
+      }
+    };
+
+    for (const dir of extraDirs) {
+      pushDir(dir);
+    }
+    const clientRoots = await getClientRootPaths();
+    for (const dir of clientRoots) {
+      pushDir(dir);
+    }
+    for (const saved of state.recentRoots) {
+      pushDir(saved);
+    }
+    return [...rootSet];
+  }
+
+  /** 清理已失效的历史最近文件记录 */
+  function pruneRecentFiles(): void {
+    const valid = state.recentFiles.filter(
+      (f) => isPathAllowed(f) && existsSync(f) && isHtmlFilename(f)
+    );
+    if (valid.length !== state.recentFiles.length) {
+      state.recentFiles = valid;
+      savePersistedState(statePath, state);
+    }
+  }
+
+  /** 扫描并（可选）打开指定目录/文件，构造完整前端负载 */
+  async function scanAndBuildPayload(params: {
+    customPath?: string;
+    workspaceDir?: string;
+    rememberCustom?: boolean;
+  }): Promise<{
+    files: EnrichedHtmlFile[];
+    roots: string[];
+    directFile: EnrichedHtmlFile | null;
+    currentFile: EnrichedHtmlFile | null;
+    currentPreviewUrl: string;
+    currentFingerprint: string;
+  }> {
+    const extraDirs = params.workspaceDir ? [params.workspaceDir] : [];
+    const scanInputs = await collectKnownRoots(extraDirs);
+    let directFile: EnrichedHtmlFile | null = null;
+
+    const customPathRaw = params.customPath?.trim() || '';
+    if (customPathRaw) {
+      const resolvedCustom = resolveInputPath(customPathRaw);
+      if (!resolvedCustom) {
+        throw new Error('路径必须是有效的本地绝对路径（如 /path/to/file.html 或 file:// URI）');
+      }
+      if (!isPathAllowed(resolvedCustom)) {
+        throw new Error('安全限制：禁止访问系统敏感目录或凭据文件');
+      }
+      if (!existsSync(resolvedCustom)) {
+        throw new Error(`路径不存在：${resolvedCustom}`);
+      }
+      const st = statSync(resolvedCustom);
+      if (st.isDirectory()) {
+        if (!scanInputs.includes(resolvedCustom)) {
+          scanInputs.unshift(resolvedCustom);
+        }
+        if (params.rememberCustom !== false) {
+          state.recentRoots = pushRecentUnique(state.recentRoots, resolvedCustom, MAX_RECENT_ROOTS);
+          savePersistedState(statePath, state);
+        }
+      } else if (st.isFile()) {
+        if (!isHtmlFilename(resolvedCustom)) {
+          throw new Error(`暂不支持非 HTML 文件：${basename(resolvedCustom)}`);
+        }
+        const mounted = previewHttp.registry.mountForFile(resolvedCustom, scanInputs);
+        if (!mounted) {
+          throw new Error('无法挂载该文件所在目录');
+        }
+        const record = buildHtmlFileRecord(resolvedCustom, mounted.rootDir);
+        if (record) {
+          directFile = {
+            ...record,
+            mountId: mounted.entry.mountId,
+            previewUrl: previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, record.relPath),
+          };
+        }
+        if (!scanInputs.includes(mounted.rootDir)) {
+          scanInputs.push(mounted.rootDir);
+        }
+      } else {
+        throw new Error('目标路径既不是目录也不是普通文件');
+      }
+    }
+
+    for (const rootDir of scanInputs) {
+      previewHttp.registry.mount(rootDir);
+    }
+
+    const scanned = scanHtmlFiles(scanInputs);
+    const enrichedFiles: EnrichedHtmlFile[] = [];
+    for (const item of scanned) {
+      const enriched = enrichFileWithMount(item, previewHttp.registry);
+      if (enriched) {
+        enrichedFiles.push(enriched);
+      }
+    }
+
+    if (directFile && !enrichedFiles.some((f) => f.path === directFile!.path)) {
+      enrichedFiles.unshift(directFile);
+    }
+
+    pruneRecentFiles();
+
+    // 按优先级挑选当前文件：directFile > 工作区最高优先级文件 > 仍存在的 lastFile
+    let targetPath = directFile?.path || '';
+    if (!targetPath && enrichedFiles.length > 0) {
+      targetPath = enrichedFiles[0].path;
+    } else if (
+      !targetPath &&
+      state.lastFile &&
+      isPathAllowed(state.lastFile) &&
+      existsSync(state.lastFile) &&
+      isHtmlFilename(state.lastFile)
+    ) {
+      targetPath = state.lastFile;
+    }
+
+    let currentFile: EnrichedHtmlFile | null = null;
+    let currentPreviewUrl = '';
+    let currentFingerprint = '';
+
+    if (targetPath) {
+      const opened = await openHtmlRecord(targetPath, scanInputs);
+      currentFile = opened.file;
+      currentPreviewUrl = opened.previewUrl;
+      currentFingerprint = opened.fingerprint;
+      if (currentFile && !enrichedFiles.some((f) => f.path === currentFile!.path)) {
+        enrichedFiles.unshift(currentFile);
+      }
+    }
+
+    return {
+      files: enrichedFiles,
+      roots: scanInputs,
+      directFile,
+      currentFile,
+      currentPreviewUrl,
+      currentFingerprint,
+    };
+  }
+
+  /** 挂载并记录打开单个 HTML 文件 */
+  async function openHtmlRecord(
+    rawFilePath: string,
+    knownRoots?: string[]
+  ): Promise<{
+    file: EnrichedHtmlFile | null;
+    previewUrl: string;
+    mtimeMs: number;
+    fingerprint: string;
+  }> {
+    const absFile = validateTargetFilePath(rawFilePath, { requireHtml: true });
+    const candidateRoots = knownRoots ?? (await collectKnownRoots());
+    const mounted = previewHttp.registry.mountForFile(absFile, candidateRoots);
+    if (!mounted) {
+      throw new Error('无法挂载文件所在目录');
+    }
+    const relPath = toPosixRelativePath(mounted.rootDir, absFile);
+    const previewUrl = previewHttp.registry.buildPreviewUrl(mounted.entry.mountId, relPath);
+    const record = buildHtmlFileRecord(absFile, mounted.rootDir);
+    const fp = computePreviewFingerprint(absFile);
+
+    state.lastFile = absFile;
+    state.recentFiles = pushRecentUnique(state.recentFiles, absFile, MAX_RECENT_FILES);
+    savePersistedState(statePath, state);
+
+    const file: EnrichedHtmlFile | null = record
+      ? {
+          ...record,
+          mountId: mounted.entry.mountId,
+          previewUrl,
+        }
+      : null;
+
+    return {
+      file,
+      previewUrl,
+      mtimeMs: fp.mtimeMs,
+      fingerprint: fp.fingerprint,
+    };
+  }
+
+  // 1. 注册 MCP App 单文件 HTML UI 资源
+  const uiResourceMeta = {
+    prefersBorder: false,
+    csp: {
+      frameDomains: [previewHttp.origin],
+      connectDomains: [previewHttp.origin],
+    },
+  };
+
+  registerAppResource(
+    server,
+    'Local HTML Preview',
+    APP_URI,
+    {
+      description: 'Local HTML Preview interactive UI with Comment/Quote annotation sync',
+      mimeType: RESOURCE_MIME_TYPE,
+      _meta: { ui: uiResourceMeta },
+    },
+    async () => {
+      if (!existsSync(uiHtmlPath)) {
+        throw new Error(`找不到构建后的 UI 资源文件：${uiHtmlPath}`);
+      }
+      const html = readFileSync(uiHtmlPath, 'utf-8');
+      return {
+        contents: [
+          {
+            uri: APP_URI,
+            mimeType: RESOURCE_MIME_TYPE,
+            text: html,
+            _meta: { ui: uiResourceMeta },
+          },
+        ],
+      };
+    }
+  );
+
+  // 2. 注册主入口工具 preview_html（模型与辅助面板入口均可调用）
+  registerAppTool(
+    server,
+    'preview_html',
+    {
+      title: 'Local HTML Preview',
+      description:
+        '在 Antigravity 右侧辅助面板预览本地 HTML 文件或扫描工作区 HTML 设计稿/QA 报告，并支持通过 Comment (C) / Quote (⌘L) 将页面批注挂起至聊天输入框。',
+      inputSchema: z.object({
+        filePath: z.string().optional().describe('要预览的本地 .html/.htm 文件或目录的绝对路径（可选）'),
+        workspaceDir: z.string().optional().describe('附加扫描的工作区目录绝对路径（可选）'),
+      }),
+      _meta: {
+        ui: { resourceUri: APP_URI },
+        'com.google.antigravity/ui': {
+          entrypoints: [{ type: 'aux_pane', title: 'Local HTML Preview' }],
+        },
+      },
+    },
+    async (args) => {
+      const payload = await scanAndBuildPayload({
+        customPath: args?.filePath,
+        workspaceDir: args?.workspaceDir,
+        rememberCustom: true,
+      });
+
+      const summary = payload.currentFile
+        ? `已在 Local HTML Preview 打开：${payload.currentFile.path}（共扫描到 ${payload.files.length} 个 HTML 文件）`
+        : `已打开 Local HTML Preview（当前工作区暂未扫描到 HTML 文件，可在面板顶部输入路径打开）`;
+
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: {
+          previewOrigin: previewHttp.origin,
+          token: previewHttp.token,
+          files: payload.files,
+          roots: payload.roots,
+          currentFile: payload.currentFile,
+          currentPreviewUrl: payload.currentPreviewUrl,
+          currentFingerprint: payload.currentFingerprint,
+          state,
+        },
+      };
+    }
+  );
+
+  const APP_ONLY_META = {
+    ui: {
+      visibility: ['app'] as Array<'app' | 'model'>,
+    },
+  };
+
+  // 3. 注册 App-only 工具集
+  registerAppTool(
+    server,
+    'app_scan_html',
+    {
+      title: 'Scan HTML Files',
+      description: '扫描工作区或自定义目录下的本地 HTML 文件列表',
+      inputSchema: z.object({
+        customPath: z.string().optional(),
+        rememberCustom: z.boolean().optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const payload = await scanAndBuildPayload({
+        customPath: args?.customPath,
+        rememberCustom: args?.rememberCustom,
+      });
+      return {
+        content: [{ type: 'text', text: `scanned ${payload.files.length} files` }],
+        structuredContent: {
+          previewOrigin: previewHttp.origin,
+          token: previewHttp.token,
+          files: payload.files,
+          roots: payload.roots,
+          directFile: payload.directFile,
+          currentFile: payload.currentFile,
+          currentPreviewUrl: payload.currentPreviewUrl,
+          currentFingerprint: payload.currentFingerprint,
+          state,
+        },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_open_html',
+    {
+      title: 'Open HTML File',
+      description: '挂载并打开指定本地 HTML 文件',
+      inputSchema: z.object({
+        filePath: z.string(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const opened = await openHtmlRecord(args.filePath);
+      return {
+        content: [{ type: 'text', text: opened.file?.path || args.filePath }],
+        structuredContent: {
+          previewOrigin: previewHttp.origin,
+          token: previewHttp.token,
+          file: opened.file,
+          previewUrl: opened.previewUrl,
+          mtimeMs: opened.mtimeMs,
+          fingerprint: opened.fingerprint,
+          state,
+        },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_get_source',
+    {
+      title: 'Get HTML Source',
+      description: '安全读取本地 HTML 文件源码文本',
+      inputSchema: z.object({
+        filePath: z.string(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const absFile = validateTargetFilePath(args.filePath);
+      const source = readHtmlSourceSafely(absFile, MAX_SOURCE_BYTES);
+      if (!source) {
+        throw new Error(`无法读取文件源码：${absFile}`);
+      }
+      return {
+        content: [{ type: 'text', text: `source loaded (${source.size} bytes)` }],
+        structuredContent: {
+          filePath: absFile,
+          ...source,
+        },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_stat_html',
+    {
+      title: 'Stat HTML File',
+      description: '获取本地 HTML 文件及其关联静态资源目录指纹以判断是否需要热刷新',
+      inputSchema: z.object({
+        filePath: z.string(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const absFile = resolveInputPath(args.filePath);
+      if (!absFile) {
+        throw new Error('无效的文件路径');
+      }
+      if (!isPathAllowed(absFile)) {
+        throw new Error('安全限制：禁止探测敏感路径');
+      }
+      const fp = computePreviewFingerprint(absFile);
+      return {
+        content: [{ type: 'text', text: fp.fingerprint }],
+        structuredContent: { ...fp },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_update_state',
+    {
+      title: 'Update Preview State',
+      description: '更新并持久化预览面板偏好设置或移除历史根目录',
+      inputSchema: z.object({
+        removeRoot: z.string().optional(),
+        autoReload: z.boolean().optional(),
+        viewportMode: z.enum(['fill', 'desktop', 'mobile']).optional(),
+        fitScale: z.boolean().optional(),
+        clearRecentFiles: z.boolean().optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      if (typeof args?.removeRoot === 'string') {
+        const target = resolveInputPath(args.removeRoot) ?? resolve(args.removeRoot);
+        state.recentRoots = state.recentRoots.filter((r) => resolve(r) !== target);
+      }
+      if (typeof args?.autoReload === 'boolean') {
+        state.autoReload = args.autoReload;
+      }
+      if (args?.viewportMode) {
+        state.viewportMode = args.viewportMode;
+      }
+      if (typeof args?.fitScale === 'boolean') {
+        state.fitScale = args.fitScale;
+      }
+      if (args?.clearRecentFiles === true) {
+        state.recentFiles = [];
+      }
+      savePersistedState(statePath, state);
+      return {
+        content: [{ type: 'text', text: 'state updated' }],
+        structuredContent: { state },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_open_external',
+    {
+      title: 'Open In External Browser',
+      description: '使用系统默认浏览器打开当前本地 HTML 文件',
+      inputSchema: z.object({
+        filePath: z.string(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const absFile = validateTargetFilePath(args.filePath, { requireHtml: true });
+      await openExternal(absFile);
+      console.error(`[local-html-preview] 已调用外部浏览器打开: ${absFile}`);
+      return {
+        content: [{ type: 'text', text: `已在外部浏览器打开 ${absFile}` }],
+        structuredContent: { ok: true, filePath: absFile },
+      };
+    }
+  );
+
+  const close = async (): Promise<void> => {
+    try {
+      await server.close();
+    } catch {
+      // 忽略 MCP server 关闭异常
+    }
+    await previewHttp.close();
+  };
+
+  return { server, previewHttp, close };
+}
+
+// 仅作为命令行主入口运行时启动 stdio transport
+const currentEntryPath = fileURLToPath(import.meta.url);
+const invokedPath = process.argv[1] ? resolve(process.argv[1]) : '';
+if (invokedPath && resolveRealPathSafely(invokedPath) === resolveRealPathSafely(currentEntryPath)) {
+  const dataDir = parseDataDirArg(process.argv.slice(2));
+  createPreviewMcpRuntime({ dataDir })
+    .then(async (runtime) => {
+      const transport = new StdioServerTransport();
+      await runtime.server.connect(transport);
+      console.error(`[local-html-preview] MCP Server v${SERVER_VERSION} 已就绪 (dataDir=${dataDir})`);
+
+      const shutdown = async (sig: string) => {
+        console.error(`[local-html-preview] 收到信号 ${sig}，正在关闭服务...`);
+        await runtime.close();
+        process.exit(0);
+      };
+      for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+        process.on(sig, () => {
+          void shutdown(sig);
+        });
+      }
+    })
+    .catch((err) => {
+      console.error('[local-html-preview] MCP Server 启动失败:', err);
+      process.exit(1);
+    });
+}

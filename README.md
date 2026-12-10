@@ -1,0 +1,38 @@
+# Local HTML Preview
+
+在 Google Antigravity 右侧辅助面板（Aux Pane）以 **MCP App** 形态直接预览本地 HTML 页面（单文件设计稿、多文件静态站点、QA 可视化报告），并支持原生手感的 **`Comment C | Quote ⌘L`** 划词标注与 DOM 元素点选，将批注与引用直接作为待发送 **pill** 挂到 AGY 聊天输入框上方。
+
+## 核心能力
+
+- **工作区自动扫描与多文件静态站点挂载**：自动读取 MCP 客户端工作区 `roots` 并按设计稿/QA 报告优先级排序，支持相对路径图片、CSS、JS 与 SVG `url(#...)` 正常渲染，并通过本地 `127.0.0.1` 随机端口 + 令牌校验提供安全隔离访问。
+- **多视口与自适应缩放**：支持 `铺满`、`桌面 1440`、`窄屏 390` 切换与等比缩放，方便在窄侧边栏中查看完整桌面布局。
+- **2 秒自动热刷新与源码对照**：实时监听 HTML 及同级静态资源目录变更并保留跨源滚动位置自动刷新；支持在 `网页` / `源码` 模式间随时切换。
+- **原生手感单向标注（输入区 Pill 同步）**：
+  - **划词胶囊条 `Comment C | Quote ⌘L`**：在网页或源码模式下选中文本后弹出胶囊条，按 `C` 填写批注、按 `⌘L`（或 `Ctrl+L`）直接引用。
+  - **元素点选标注**：点击工具栏 `标注元素` 进入点选模式，点击任意 DOM 组件即可附带 CSS Selector、尺寸与最近章节标题添加批注或引用。
+  - **输入框 Pill 与管理抽屉**：通过 `@modelcontextprotocol/ext-apps` 的 `updateModelContext` 实时挂起到 AGY 输入框上方；可在右侧 `批注` 抽屉定位、编辑、删除、清空或点击「立即发送给 AGY」。
+
+## 一键安装
+
+```bash
+agy plugin install https://github.com/hangox/antigravity-local-html-preview
+```
+
+安装后即可在 Antigravity App 右侧辅助面板顶部的 **`+`** 菜单中选择 **Local HTML Preview**，或直接在对话中让 Agent 预览指定的本地 `.html` 文件。
+
+## 本地开发与校验
+
+仓库已包含预构建产物 `mcp/dist/ui.html` 与 `mcp/dist/mcp-server.mjs`，安装后无需额外构建即可运行。如需二次开发：
+
+```bash
+cd mcp
+bun install
+bun run build
+env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy bun test
+```
+
+校验插件清单：
+
+```bash
+agy plugin validate --strict .
+```

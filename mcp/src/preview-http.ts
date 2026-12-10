@@ -1,0 +1,522 @@
+/**
+ * 本地静态预览 HTTP 服务与状态持久化模块（供 MCP App 内嵌 iframe 加载本地 HTML 及相对资源）
+ * - 严格监听 127.0.0.1，使用随机 32 位 hex token 鉴权
+ * - 所有日志严格输出到 stderr（console.error），严禁写入 stdout 污染 MCP stdio 通道
+ */
+
+import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import {
+  injectPreviewAnnotationBridge,
+  injectPreviewLayoutGuard,
+  injectPreviewTokenAndBridge,
+} from './html-rewriter.ts';
+import {
+  buildHtmlFileRecord,
+  computeMountId,
+  isHtmlFilename,
+  isPathAllowed,
+  isPathInsideRoot,
+  resolveInputPath,
+  resolveRealPathSafely,
+  type ScannedHtmlFile,
+} from './scanner.ts';
+
+const execFileAsync = promisify(execFile);
+const BIND_HOST = '127.0.0.1';
+export const MAX_RECENT_ROOTS = 12;
+export const MAX_RECENT_FILES = 20;
+
+export type ViewportMode = 'fill' | 'desktop' | 'mobile';
+
+export interface PersistedState {
+  recentRoots: string[];
+  recentFiles: string[];
+  lastFile: string;
+  autoReload: boolean;
+  viewportMode: ViewportMode;
+  fitScale: boolean;
+}
+
+export interface MountEntry {
+  mountId: string;
+  rootPath: string;
+  realRoot: string;
+}
+
+export interface EnrichedHtmlFile extends ScannedHtmlFile {
+  mountId: string;
+  previewUrl: string;
+}
+
+/** 静态资源 MIME 类型映射表 */
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+};
+
+/** 创建默认持久化状态对象 */
+export function createDefaultState(): PersistedState {
+  return {
+    recentRoots: [],
+    recentFiles: [],
+    lastFile: '',
+    autoReload: true,
+    viewportMode: 'fill',
+    fitScale: true,
+  };
+}
+
+/** 从磁盘读取持久化状态，失败时回退默认状态 */
+export function loadPersistedState(statePath: string): PersistedState {
+  const fallback = createDefaultState();
+  try {
+    if (!existsSync(statePath)) {
+      return fallback;
+    }
+    const parsed = JSON.parse(readFileSync(statePath, 'utf-8')) as Partial<PersistedState>;
+    return {
+      recentRoots: Array.isArray(parsed.recentRoots)
+        ? parsed.recentRoots.filter((r): r is string => typeof r === 'string')
+        : [],
+      recentFiles: Array.isArray(parsed.recentFiles)
+        ? parsed.recentFiles.filter((f): f is string => typeof f === 'string')
+        : [],
+      lastFile: typeof parsed.lastFile === 'string' ? parsed.lastFile : '',
+      autoReload: typeof parsed.autoReload === 'boolean' ? parsed.autoReload : true,
+      viewportMode:
+        parsed.viewportMode === 'desktop' || parsed.viewportMode === 'mobile' || parsed.viewportMode === 'fill'
+          ? parsed.viewportMode
+          : 'fill',
+      fitScale: typeof parsed.fitScale === 'boolean' ? parsed.fitScale : true,
+    };
+  } catch (err) {
+    console.error('[local-html-preview] 读取状态文件失败，使用默认状态:', err);
+    return fallback;
+  }
+}
+
+/** 将持久化状态写入磁盘 */
+export function savePersistedState(statePath: string, state: PersistedState): void {
+  try {
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('[local-html-preview] 保存状态文件失败:', err);
+  }
+}
+
+/** 推送数组最近使用项（置顶去重并截断长度） */
+export function pushRecentUnique(list: string[], item: string, limit: number): string[] {
+  const next = [item, ...list.filter((existing) => existing !== item)];
+  return next.slice(0, limit);
+}
+
+/** 本地目录挂载注册表：将安全根目录映射为稳定短哈希 mountId */
+export class MountRegistry {
+  #mounts = new Map<string, MountEntry>();
+
+  /** 挂载根目录并返回 mountId，目录不合法时返回 null */
+  mount(rootDir: string): MountEntry | null {
+    const absRoot = resolve(rootDir);
+    if (!isPathAllowed(absRoot) || !existsSync(absRoot)) {
+      return null;
+    }
+    try {
+      const st = statSync(absRoot);
+      if (!st.isDirectory()) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    const realRoot = resolveRealPathSafely(absRoot);
+    const mountId = computeMountId(realRoot);
+    const existing = this.#mounts.get(mountId);
+    if (existing) {
+      return existing;
+    }
+    const entry: MountEntry = { mountId, rootPath: absRoot, realRoot };
+    this.#mounts.set(mountId, entry);
+    return entry;
+  }
+
+  get(mountId: string): MountEntry | undefined {
+    return this.#mounts.get(mountId);
+  }
+
+  /** 根据已知根目录集合为文件挑选最优挂载根（优先已有大根目录，确保上级相对资源可读） */
+  mountForFile(absFilePath: string, candidateRoots: string[]): { entry: MountEntry; rootDir: string } | null {
+    const realFile = resolveRealPathSafely(absFilePath);
+    let bestRoot = '';
+    let bestRealLen = -1;
+
+    for (const rootCandidate of candidateRoots) {
+      const absCandidate = resolve(rootCandidate);
+      if (!isPathAllowed(absCandidate) || !existsSync(absCandidate)) {
+        continue;
+      }
+      if (isPathInsideRoot(realFile, absCandidate)) {
+        const realCandidate = resolveRealPathSafely(absCandidate);
+        if (realCandidate.length > bestRealLen) {
+          bestRealLen = realCandidate.length;
+          bestRoot = absCandidate;
+        }
+      }
+    }
+
+    const chosenRoot = bestRoot || dirname(absFilePath);
+    const entry = this.mount(chosenRoot);
+    if (!entry) {
+      return null;
+    }
+    return { entry, rootDir: chosenRoot };
+  }
+
+  /** 构造预览站点相对 URL 路径 */
+  buildPreviewUrl(mountId: string, relPath: string): string {
+    const encoded = relPath
+      .split('/')
+      .filter((seg) => seg.length > 0)
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    return `/site/${mountId}/${encoded}`;
+  }
+}
+
+/** 将扫描到的文件记录绑定到挂载点并附加 previewUrl */
+export function enrichFileWithMount(file: ScannedHtmlFile, registry: MountRegistry): EnrichedHtmlFile | null {
+  const entry = registry.mount(file.root);
+  if (!entry) {
+    return null;
+  }
+  return {
+    ...file,
+    mountId: entry.mountId,
+    previewUrl: registry.buildPreviewUrl(entry.mountId, file.relPath),
+  };
+}
+
+/** 校验传入的文件路径是否合法、非敏感、存在且符合要求 */
+export function validateTargetFilePath(
+  rawFilePath: string,
+  options: { requireHtml?: boolean } = {}
+): string {
+  const absFile = resolveInputPath(rawFilePath);
+  if (!absFile) {
+    throw new Error('filePath 必须为合法的绝对路径或 file:// URI');
+  }
+  if (!isPathAllowed(absFile)) {
+    throw new Error('安全限制：禁止访问系统敏感路径下的文件');
+  }
+  if (!existsSync(absFile)) {
+    throw new Error(`文件不存在：${absFile}`);
+  }
+  const st = statSync(absFile);
+  if (!st.isFile()) {
+    throw new Error('目标路径不是普通文件');
+  }
+  if (options.requireHtml && !isHtmlFilename(absFile)) {
+    throw new Error(`仅允许打开 HTML 文件（${basename(absFile)}）`);
+  }
+  return absFile;
+}
+
+/** 解析 macOS LaunchServices 默认 https 处理器对应的浏览器 Bundle ID */
+async function resolveMacDefaultBrowserBundleId(): Promise<string | null> {
+  const plistPath = join(
+    homedir(),
+    'Library',
+    'Preferences',
+    'com.apple.LaunchServices',
+    'com.apple.launchservices.secure.plist'
+  );
+  if (!existsSync(plistPath)) {
+    return null;
+  }
+  try {
+    const { stdout } = await execFileAsync('plutil', ['-convert', 'json', '-o', '-', plistPath], {
+      encoding: 'utf-8',
+      timeout: 3000,
+    });
+    const parsed = JSON.parse(stdout) as {
+      LSHandlers?: Array<{ LSHandlerURLScheme?: string; LSHandlerRoleAll?: string }>;
+    };
+    const handlers = Array.isArray(parsed.LSHandlers) ? parsed.LSHandlers : [];
+    const httpsHandler = handlers.find(
+      (item) => typeof item?.LSHandlerURLScheme === 'string' && item.LSHandlerURLScheme.toLowerCase() === 'https'
+    );
+    const bundleId = typeof httpsHandler?.LSHandlerRoleAll === 'string' ? httpsHandler.LSHandlerRoleAll.trim() : '';
+    return /^[a-zA-Z0-9._-]+$/.test(bundleId) ? bundleId : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 使用系统默认外部浏览器打开指定本地 HTML 文件（严禁通过 shell 执行） */
+export async function openInExternalBrowser(absFilePath: string): Promise<void> {
+  if (process.platform === 'darwin') {
+    const bundleId = await resolveMacDefaultBrowserBundleId();
+    if (bundleId) {
+      try {
+        await execFileAsync('open', ['-b', bundleId, absFilePath], { timeout: 5000 });
+        return;
+      } catch (err) {
+        console.error(`[local-html-preview] 使用默认浏览器 ${bundleId} 打开失败，回退默认 open:`, err);
+      }
+    }
+    await execFileAsync('open', [absFilePath], { timeout: 5000 });
+    return;
+  }
+  if (process.platform === 'linux') {
+    await execFileAsync('xdg-open', [absFilePath], { timeout: 5000 });
+    return;
+  }
+  if (process.platform === 'win32') {
+    await execFileAsync('cmd', ['/c', 'start', '', absFilePath], { timeout: 5000 });
+    return;
+  }
+  throw new Error(`暂不支持在当前平台 (${process.platform}) 自动打开外部浏览器`);
+}
+
+/** 从请求头或查询参数提取认证 Token */
+function extractRequestToken(req: IncomingMessage, url: URL): string {
+  const headerVal = req.headers['x-sidecar-token'];
+  if (typeof headerVal === 'string' && headerVal.trim()) {
+    return headerVal.trim();
+  }
+  const queryVal = url.searchParams.get('token');
+  return queryVal ? queryVal.trim() : '';
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(JSON.stringify(payload));
+}
+
+export interface PreviewHttpOptions {
+  port?: number;
+  token?: string;
+  registry?: MountRegistry;
+}
+
+export interface PreviewHttpHandle {
+  server: Server;
+  port: number;
+  origin: string;
+  token: string;
+  registry: MountRegistry;
+  close: () => Promise<void>;
+}
+
+/** 启动只服务静态本地站点（/site/<mountId>/...）与健康检查（/health）的 HTTP 服务 */
+export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): Promise<PreviewHttpHandle> {
+  const port = options.port ?? 0;
+  const token = options.token ?? randomBytes(16).toString('hex');
+  const registry = options.registry ?? new MountRegistry();
+  let listeningPort = port;
+
+  const handleSiteRequest = (reqUrl: URL, res: ServerResponse, requestToken: string): void => {
+    const subPath = reqUrl.pathname.slice('/site/'.length);
+    const firstSlash = subPath.indexOf('/');
+    if (firstSlash <= 0) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('未找到目标站点挂载点');
+      return;
+    }
+
+    const mountId = subPath.slice(0, firstSlash);
+    const rawRel = subPath.slice(firstSlash + 1);
+    const mount = registry.get(mountId);
+    if (!mount) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('站点挂载点不存在或已过期');
+      return;
+    }
+
+    const rawSegments = rawRel.split('/').filter((s) => s.length > 0);
+    const decodedSegments: string[] = [];
+    for (const seg of rawSegments) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('URL 路径编码非法');
+        return;
+      }
+      if (
+        !decoded ||
+        decoded === '.' ||
+        decoded === '..' ||
+        decoded.includes('/') ||
+        decoded.includes('\\') ||
+        decoded.includes('\0')
+      ) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('禁止跨越挂载根目录访问路径');
+        return;
+      }
+      decodedSegments.push(decoded);
+    }
+
+    let targetPath = decodedSegments.length > 0 ? join(mount.realRoot, ...decodedSegments) : mount.realRoot;
+    if (!isPathAllowed(targetPath) || !isPathInsideRoot(targetPath, mount.realRoot)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('禁止访问挂载边界外的路径');
+      return;
+    }
+
+    if (!existsSync(targetPath)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('目标文件不存在');
+      return;
+    }
+
+    try {
+      let st = statSync(targetPath);
+      if (st.isDirectory()) {
+        const indexCandidate = join(targetPath, 'index.html');
+        if (!existsSync(indexCandidate)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('目录下不存在 index.html');
+          return;
+        }
+        targetPath = indexCandidate;
+        st = statSync(targetPath);
+      }
+      if (!st.isFile()) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('目标不是可读文件');
+        return;
+      }
+
+      const realTarget = resolveRealPathSafely(targetPath);
+      if (!isPathAllowed(realTarget) || !isPathInsideRoot(realTarget, mount.realRoot)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('目标符号链接超出允许目录');
+        return;
+      }
+
+      const ext = extname(realTarget).toLowerCase();
+      const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+
+      if (isHtmlFilename(realTarget)) {
+        const rawHtml = readFileSync(realTarget, 'utf-8');
+        const tokenForInjection = requestToken || token;
+        const outputHtml = injectPreviewAnnotationBridge(
+          injectPreviewLayoutGuard(
+            injectPreviewTokenAndBridge(rawHtml, tokenForInjection)
+          )
+        );
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+        });
+        res.end(outputHtml);
+        return;
+      }
+
+      res.writeHead(200, {
+        'Content-Type': contentType,
+        'Content-Length': st.size,
+        'Cache-Control': 'no-store',
+      });
+      const stream = createReadStream(realTarget);
+      stream.on('error', (err) => {
+        console.error('[local-html-preview] 静态资源流读取异常:', err);
+        if (!res.headersSent) {
+          res.writeHead(500);
+        }
+        res.end();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      console.error('[local-html-preview] 处理静态资源失败:', err);
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('读取本地资源失败');
+    }
+  };
+
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    const reqUrl = new URL(req.url || '/', `http://${BIND_HOST}:${listeningPort || 80}`);
+    const pathname = reqUrl.pathname;
+    const method = (req.method || 'GET').toUpperCase();
+
+    if (method === 'GET' && pathname === '/favicon.ico') {
+      res.writeHead(204, { 'Content-Type': 'image/x-icon' });
+      res.end();
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/health') {
+      sendJson(res, 200, { ok: true, port: listeningPort });
+      return;
+    }
+
+    if (method === 'GET' && pathname.startsWith('/site/')) {
+      const requestToken = extractRequestToken(req, reqUrl);
+      if (token && requestToken !== token) {
+        sendJson(res, 401, { error: '未授权访问，缺少或无效的令牌' });
+        return;
+      }
+      handleSiteRequest(reqUrl, res, requestToken);
+      return;
+    }
+
+    sendJson(res, 404, { error: '未找到请求的路由' });
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(port, BIND_HOST, () => {
+      server.off('error', rejectListen);
+      const addr = server.address();
+      listeningPort = typeof addr === 'object' && addr ? addr.port : port;
+      console.error(`[local-html-preview] 静态预览 HTTP 服务已启动: http://${BIND_HOST}:${listeningPort}`);
+      resolveListen();
+    });
+  });
+
+  const close = (): Promise<void> =>
+    new Promise((resolveClose) => {
+      server.close(() => resolveClose());
+      server.closeAllConnections?.();
+    });
+
+  return {
+    server,
+    port: listeningPort,
+    origin: `http://${BIND_HOST}:${listeningPort}`,
+    token,
+    registry,
+    close,
+  };
+}
