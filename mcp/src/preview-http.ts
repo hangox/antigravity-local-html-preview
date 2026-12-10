@@ -321,6 +321,43 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+export const MAX_INLINE_HTML_BYTES = 10 * 1024 * 1024;
+const MAX_INLINE_HTML_SLOTS = 12;
+
+/** 内存单文件 HTML 预览暂存池（LRU 上限 12 条，单条上限 10 MiB） */
+export class InlineHtmlStore {
+  #entries = new Map<string, string>();
+
+  put(html: string): string {
+    if (typeof html !== 'string') {
+      throw new Error('HTML 内容必须为字符串');
+    }
+    if (Buffer.byteLength(html, 'utf-8') > MAX_INLINE_HTML_BYTES) {
+      throw new Error('HTML 内容超过 10 MiB 上限');
+    }
+    const slotId = randomBytes(8).toString('hex');
+    if (this.#entries.size >= MAX_INLINE_HTML_SLOTS) {
+      const oldestKey = this.#entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.#entries.delete(oldestKey);
+      }
+    }
+    this.#entries.set(slotId, html);
+    return slotId;
+  }
+
+  get(slotId: string): string | undefined {
+    const val = this.#entries.get(slotId);
+    if (val === undefined) {
+      return undefined;
+    }
+    // 命中时刷新 LRU 顺序
+    this.#entries.delete(slotId);
+    this.#entries.set(slotId, val);
+    return val;
+  }
+}
+
 export interface PreviewHttpOptions {
   port?: number;
   token?: string;
@@ -333,14 +370,16 @@ export interface PreviewHttpHandle {
   origin: string;
   token: string;
   registry: MountRegistry;
+  stageInlineHtml: (html: string) => string;
   close: () => Promise<void>;
 }
 
-/** 启动只服务静态本地站点（/site/<mountId>/...）与健康检查（/health）的 HTTP 服务 */
+/** 启动只服务静态本地站点（/site/<mountId>/...、/inline/<slotId>）与健康检查（/health）的 HTTP 服务 */
 export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): Promise<PreviewHttpHandle> {
   const port = options.port ?? 0;
   const token = options.token ?? randomBytes(16).toString('hex');
   const registry = options.registry ?? new MountRegistry();
+  const inlineStore = new InlineHtmlStore();
   let listeningPort = port;
 
   const handleSiteRequest = (reqUrl: URL, res: ServerResponse, requestToken: string): void => {
@@ -491,6 +530,33 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
       return;
     }
 
+    if (method === 'GET' && pathname.startsWith('/inline/')) {
+      const requestToken = extractRequestToken(req, reqUrl);
+      if (token && requestToken !== token) {
+        sendJson(res, 401, { error: '未授权访问，缺少或无效的令牌' });
+        return;
+      }
+      const slotId = pathname.slice('/inline/'.length);
+      if (!/^[a-f0-9]{16}$/.test(slotId)) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('未找到目标内联预览槽位');
+        return;
+      }
+      const rawHtml = inlineStore.get(slotId);
+      if (rawHtml === undefined) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('内联预览内容不存在或已过期');
+        return;
+      }
+      const outputHtml = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(rawHtml));
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(outputHtml);
+      return;
+    }
+
     sendJson(res, 404, { error: '未找到请求的路由' });
   });
 
@@ -505,6 +571,11 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
     });
   });
 
+  const stageInlineHtml = (html: string): string => {
+    const slotId = inlineStore.put(html);
+    return `/inline/${slotId}`;
+  };
+
   const close = (): Promise<void> =>
     new Promise((resolveClose) => {
       server.close(() => resolveClose());
@@ -517,6 +588,7 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
     origin: `http://${BIND_HOST}:${listeningPort}`,
     token,
     registry,
+    stageInlineHtml,
     close,
   };
 }

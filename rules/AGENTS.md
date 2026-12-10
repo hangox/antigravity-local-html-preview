@@ -2,6 +2,7 @@
 
 当在 Antigravity 中生成或向用户展示本地 `.html` 预设计稿、原型页或可视化报告（如 `output/design/*.html`、`output/qa-reports/**/*.html`）时：
 
-- 除提供本地 `file://` 路径外，优先直接调用 `local-html-preview_preview` MCP Server 的 `preview_html` 工具（传入 `filePath` 和可选的 `workspaceDir`）在右侧辅助面板直接打开该 HTML 预览；
-- 若用户需要手动打开或切换面板，可提示其从右侧辅助面板顶部 `+` 菜单打开 **Local HTML Preview**；
-- 这样用户无需切换到外部浏览器，即可在 Antigravity 右侧辅助面板预览网页，并通过 `Comment (C)` / `Quote (⌘L)` 或「标注元素」把批注直接作为 pill 挂到聊天输入框上方。
+- 在回复中附带 `[文件名](file:///...)` 链接，用户点击后将由 **Local HTML Preview** 自定义文件查看器（`.html` / `.htm`）直接渲染预览；
+- 如需在右侧辅助面板主动弹出预览，或确保包含相对路径图片/CSS/JS 的多文件复杂站点完整加载，同时调用 `local-html-preview_preview` MCP Server 的 `preview_html` 工具（传入 `filePath` 和可选的 `workspaceDir`）；
+- 若用户需要手动切换页面，可提示其从右侧辅助面板顶部 `+` 菜单打开 **Local HTML Preview**；
+- 用户可在预览页面通过 `Comment (C)` / `Quote (⌘L)` 或「标注元素」把批注直接作为 pill 挂到聊天输入框上方。

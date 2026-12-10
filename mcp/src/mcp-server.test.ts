@@ -2,7 +2,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterAll, describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -236,12 +237,32 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
         'app_stat_html',
         'app_update_state',
         'app_open_external',
+        'app_resolve_file_by_content',
+        'app_stage_inline_html',
       ]) {
         const t = toolsList.tools.find((item) => item.name === appToolName);
         expect(t).toBeDefined();
         const meta = t?._meta as { ui?: { visibility?: string[] } } | undefined;
         expect(meta?.ui?.visibility).toEqual(['app']);
       }
+
+      // 2.5 验证自定义文件查看器工具 view_html_file 元数据
+      const fileViewerTool = toolsList.tools.find((t) => t.name === 'view_html_file');
+      expect(fileViewerTool).toBeDefined();
+      const fvMeta = fileViewerTool?._meta as Record<string, unknown> | undefined;
+      expect((fvMeta?.ui as { resourceUri?: string } | undefined)?.resourceUri).toBe(
+        'ui://local-html-preview/app.html'
+      );
+      const fvEntry = (
+        fvMeta?.['com.google.antigravity/ui'] as {
+          entrypoints?: Array<{ type: string; title?: string; extensions?: string[] }>;
+        } | undefined
+      )?.entrypoints?.[0];
+      expect(fvEntry).toEqual({
+        type: 'file',
+        title: 'Local HTML Preview',
+        extensions: ['.html', '.htm'],
+      });
 
       // 3. 验证 resources/list 与 resources/read
       const resourcesList = await client.listResources();
@@ -256,6 +277,9 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect('text' in uiContent && uiContent.text).toBeTruthy();
       const uiText = 'text' in uiContent ? uiContent.text : '';
       expect(uiText).toContain('updateModelContext');
+      expect(uiText).toContain('readServerResource');
+      expect(uiText).toContain('app_resolve_file_by_content');
+      expect(uiText).toContain('app_stage_inline_html');
       expect(uiText).toContain('Comment');
       expect(uiText).toContain('Quote');
 
@@ -348,6 +372,80 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
         arguments: { filePath: join(homedir(), '.ssh', 'id_rsa') },
       });
       expect(forbiddenCall.isError).toBe(true);
+
+      // 7. 验证 v2.1.0 file_viewer 工具与内容解析 / 内联暂存链路
+      const fvCall = await client.callTool({
+        name: 'view_html_file',
+        arguments: { file: { name: 'demo.html', resourceUri: 'antigravity-file://uuid/demo.html' } },
+      });
+      expect(fvCall.isError).not.toBe(true);
+      const fvSc = fvCall.structuredContent as {
+        mode: string;
+        previewOrigin: string;
+        token: string;
+        fileViewer: { name: string; resourceUri: string };
+      };
+      expect(fvSc.mode).toBe('file_viewer');
+      expect(fvSc.fileViewer).toEqual({
+        name: 'demo.html',
+        resourceUri: 'antigravity-file://uuid/demo.html',
+      });
+
+      // 先让工作区目录被记住，再按 SHA-256 + 字节长度精准匹配工作区文件
+      await client.callTool({
+        name: 'app_scan_html',
+        arguments: { customPath: siteRoot, rememberCustom: true },
+      });
+      const rawBytes = readFileSync(targetHtml);
+      const realSha = createHash('sha256').update(rawBytes).digest('hex');
+
+      const matchedCall = await client.callTool({
+        name: 'app_resolve_file_by_content',
+        arguments: { fileName: 'demo.html', sha256: realSha, byteLength: rawBytes.byteLength },
+      });
+      expect(matchedCall.isError).not.toBe(true);
+      const matchedSc = matchedCall.structuredContent as {
+        matched: boolean;
+        file?: { path: string };
+        previewUrl?: string;
+      };
+      expect(matchedSc.matched).toBe(true);
+      expect(matchedSc.file?.path).toBe(targetHtml);
+      expect(matchedSc.previewUrl).toMatch(/^\/site\/[a-f0-9]{12}\//);
+
+      const unmatchedCall = await client.callTool({
+        name: 'app_resolve_file_by_content',
+        arguments: {
+          fileName: 'demo.html',
+          sha256: '0'.repeat(64),
+          byteLength: rawBytes.byteLength,
+        },
+      });
+      expect((unmatchedCall.structuredContent as { matched: boolean }).matched).toBe(false);
+
+      const inlineHtmlSample = '<!doctype html><html><head><title>Inline</title></head><body><p>单文件内联内容</p></body></html>';
+      const stageCall = await client.callTool({
+        name: 'app_stage_inline_html',
+        arguments: { html: inlineHtmlSample, fileName: 'inline.html' },
+      });
+      expect(stageCall.isError).not.toBe(true);
+      const stageSc = stageCall.structuredContent as {
+        previewOrigin: string;
+        token: string;
+        previewUrl: string;
+      };
+      expect(stageSc.previewUrl).toMatch(/^\/inline\/[a-f0-9]{16}$/);
+
+      const unauthInlineRes = await fetch(`${stageSc.previewOrigin}${stageSc.previewUrl}`);
+      expect(unauthInlineRes.status).toBe(401);
+
+      const authInlineRes = await fetch(`${stageSc.previewOrigin}${stageSc.previewUrl}?token=${stageSc.token}`);
+      expect(authInlineRes.status).toBe(200);
+      expect(authInlineRes.headers.get('content-type')).toContain('text/html');
+      const authInlineBody = await authInlineRes.text();
+      expect(authInlineBody).toContain('单文件内联内容');
+      expect(authInlineBody).toContain('data-lhp-layout-guard="1"');
+      expect(authInlineBody).toContain('data-lhp-annotate="1"');
     } finally {
       await client.close();
     }

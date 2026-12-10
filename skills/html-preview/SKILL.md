@@ -5,11 +5,12 @@ description: 当用户需要预览本地 HTML 文件、预设计网页、原型�
 
 # Local HTML Preview 技能
 
-本插件以 **Antigravity MCP App** 形式在右侧辅助面板提供原生本地 HTML 网页预览与单向标注能力，无需离开 Antigravity 即可预览页面并将批注直接挂起至聊天输入框上方。
+本插件以 **Antigravity MCP App** 形式提供本地 HTML 网页预览与单向标注能力，支持在右侧辅助面板打开，也支持接管 `.html` / `.htm` 文件点击预览，并将批注直接挂起至聊天输入框上方。
 
 ## 打开方式
 
-- **Agent 自动打开（推荐）**：调用 `local-html-preview_preview` 的 `preview_html` 工具，传入 `filePath`（和可选的 `workspaceDir`）即可自动在右侧辅助面板打开或更新目标 HTML。
+- **点击链接直接打开（`file` 文件查看器）**：在聊天或 Files Changed 中直接点击任意 `[文件名](file:///.../xxx.html)` 链接，Antigravity 会自动用 **Local HTML Preview** 渲染预览（如内容匹配当前工作区多文件站点，会自动挂载同级相对资源）。
+- **Agent 主动打开（推荐用于自动弹出 / 多文件站点）**：调用 `local-html-preview_preview` 的 `preview_html` 工具，传入 `filePath`（和可选的 `workspaceDir`）即可自动在右侧辅助面板打开或更新目标 HTML。
 - **用户手动打开**：在右侧辅助面板顶部 `+` 菜单中选择 **Local HTML Preview**（将以空参数自动扫描当前工作区并选中最高优先级设计稿/报告）。
 
 ## 支持能力

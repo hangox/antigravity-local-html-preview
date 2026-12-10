@@ -34890,6 +34890,7 @@ class StdioServerTransport {
 }
 
 // src/mcp-server.ts
+import { createHash as createHash2 } from "node:crypto";
 import { existsSync as existsSync3, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { basename as basename3, dirname as dirname3, join as join3, resolve as resolve3 } from "node:path";
@@ -36371,10 +36372,43 @@ function sendJson(res, status, payload) {
   });
   res.end(JSON.stringify(payload));
 }
+var MAX_INLINE_HTML_BYTES = 10 * 1024 * 1024;
+var MAX_INLINE_HTML_SLOTS = 12;
+
+class InlineHtmlStore {
+  #entries = new Map;
+  put(html) {
+    if (typeof html !== "string") {
+      throw new Error("HTML 内容必须为字符串");
+    }
+    if (Buffer.byteLength(html, "utf-8") > MAX_INLINE_HTML_BYTES) {
+      throw new Error("HTML 内容超过 10 MiB 上限");
+    }
+    const slotId = randomBytes(8).toString("hex");
+    if (this.#entries.size >= MAX_INLINE_HTML_SLOTS) {
+      const oldestKey = this.#entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.#entries.delete(oldestKey);
+      }
+    }
+    this.#entries.set(slotId, html);
+    return slotId;
+  }
+  get(slotId) {
+    const val = this.#entries.get(slotId);
+    if (val === undefined) {
+      return;
+    }
+    this.#entries.delete(slotId);
+    this.#entries.set(slotId, val);
+    return val;
+  }
+}
 async function startPreviewHttpServer(options = {}) {
   const port = options.port ?? 0;
   const token = options.token ?? randomBytes(16).toString("hex");
   const registry2 = options.registry ?? new MountRegistry;
+  const inlineStore = new InlineHtmlStore;
   let listeningPort = port;
   const handleSiteRequest = (reqUrl, res, requestToken) => {
     const subPath = reqUrl.pathname.slice("/site/".length);
@@ -36499,6 +36533,32 @@ async function startPreviewHttpServer(options = {}) {
       handleSiteRequest(reqUrl, res, requestToken);
       return;
     }
+    if (method === "GET" && pathname.startsWith("/inline/")) {
+      const requestToken = extractRequestToken(req, reqUrl);
+      if (token && requestToken !== token) {
+        sendJson(res, 401, { error: "未授权访问，缺少或无效的令牌" });
+        return;
+      }
+      const slotId = pathname.slice("/inline/".length);
+      if (!/^[a-f0-9]{16}$/.test(slotId)) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("未找到目标内联预览槽位");
+        return;
+      }
+      const rawHtml = inlineStore.get(slotId);
+      if (rawHtml === undefined) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("内联预览内容不存在或已过期");
+        return;
+      }
+      const outputHtml = injectPreviewAnnotationBridge(injectPreviewLayoutGuard(rawHtml));
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store"
+      });
+      res.end(outputHtml);
+      return;
+    }
     sendJson(res, 404, { error: "未找到请求的路由" });
   });
   await new Promise((resolveListen, rejectListen) => {
@@ -36511,6 +36571,10 @@ async function startPreviewHttpServer(options = {}) {
       resolveListen();
     });
   });
+  const stageInlineHtml = (html) => {
+    const slotId = inlineStore.put(html);
+    return `/inline/${slotId}`;
+  };
   const close = () => new Promise((resolveClose) => {
     server.close(() => resolveClose());
     server.closeAllConnections?.();
@@ -36521,13 +36585,14 @@ async function startPreviewHttpServer(options = {}) {
     origin: `http://${BIND_HOST}:${listeningPort}`,
     token,
     registry: registry2,
+    stageInlineHtml,
     close
   };
 }
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.0.0";
+var SERVER_VERSION = "2.1.0";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -36812,6 +36877,121 @@ async function createPreviewMcpRuntime(options = {}) {
       visibility: ["app"]
     }
   };
+  j(server, "view_html_file", {
+    title: "Local HTML Preview",
+    description: "在 Antigravity 文件标签页中直接渲染预览本地 .html / .htm 文件，并支持 Comment (C) / Quote (⌘L) 批注",
+    inputSchema: exports_external.object({
+      file: exports_external.object({
+        name: exports_external.string().optional(),
+        resourceUri: exports_external.string().optional()
+      }).optional()
+    }),
+    _meta: {
+      ui: { resourceUri: APP_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          {
+            type: "file",
+            title: "Local HTML Preview",
+            extensions: [".html", ".htm"]
+          }
+        ]
+      }
+    }
+  }, async (args) => {
+    const fileName = args?.file?.name || "";
+    const resourceUri = args?.file?.resourceUri || "";
+    return {
+      content: [
+        {
+          type: "text",
+          text: fileName ? `已在 Local HTML Preview 文件查看器打开：${fileName}` : "已在 Local HTML Preview 文件查看器打开 HTML 文件"
+        }
+      ],
+      structuredContent: {
+        mode: "file_viewer",
+        previewOrigin: previewHttp.origin,
+        token: previewHttp.token,
+        fileViewer: {
+          name: fileName,
+          resourceUri
+        },
+        state
+      }
+    };
+  });
+  j(server, "app_resolve_file_by_content", {
+    title: "Resolve Workspace HTML By Content",
+    description: "按文件名、字节大小与 SHA-256 指纹匹配工作区内的本地 HTML 文件以挂载完整相对资源站点",
+    inputSchema: exports_external.object({
+      fileName: exports_external.string(),
+      sha256: exports_external.string(),
+      byteLength: exports_external.number().int().nonnegative()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    const targetName = basename3(args.fileName);
+    const targetHash = args.sha256.toLowerCase();
+    const targetSize = args.byteLength;
+    if (targetSize > MAX_INLINE_HTML_BYTES || !/^[a-f0-9]{64}$/.test(targetHash)) {
+      return {
+        content: [{ type: "text", text: "unmatched" }],
+        structuredContent: { matched: false }
+      };
+    }
+    const knownRoots = await collectKnownRoots();
+    const scanned = scanHtmlFiles(knownRoots);
+    const candidates = scanned.filter((item) => item.name === targetName && item.size === targetSize);
+    for (const hit of candidates) {
+      try {
+        const buf = readFileSync3(hit.path);
+        if (buf.byteLength !== targetSize)
+          continue;
+        const digest = createHash2("sha256").update(buf).digest("hex");
+        if (digest === targetHash) {
+          const opened = await openHtmlRecord(hit.path, knownRoots);
+          return {
+            content: [{ type: "text", text: `matched:${hit.path}` }],
+            structuredContent: {
+              matched: true,
+              previewOrigin: previewHttp.origin,
+              token: previewHttp.token,
+              file: opened.file,
+              previewUrl: opened.previewUrl,
+              fingerprint: opened.fingerprint,
+              state
+            }
+          };
+        }
+      } catch {}
+    }
+    return {
+      content: [{ type: "text", text: "unmatched" }],
+      structuredContent: { matched: false }
+    };
+  });
+  j(server, "app_stage_inline_html", {
+    title: "Stage Inline HTML Content",
+    description: "将文件查看器读取的单文件 HTML 暂存到本地安全内存预览槽位",
+    inputSchema: exports_external.object({
+      html: exports_external.string(),
+      fileName: exports_external.string().optional()
+    }),
+    _meta: APP_ONLY_META
+  }, async (args) => {
+    if (Buffer.byteLength(args.html, "utf-8") > MAX_INLINE_HTML_BYTES) {
+      throw new Error("HTML 内容超过 10 MiB 限制");
+    }
+    const previewUrl = previewHttp.stageInlineHtml(args.html);
+    return {
+      content: [{ type: "text", text: previewUrl }],
+      structuredContent: {
+        previewOrigin: previewHttp.origin,
+        token: previewHttp.token,
+        previewUrl
+      }
+    };
+  });
   j(server, "app_scan_html", {
     title: "Scan HTML Files",
     description: "扫描工作区或自定义目录下的本地 HTML 文件列表",

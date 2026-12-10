@@ -31,7 +31,13 @@ interface PersistedState {
   fitScale: boolean;
 }
 
+interface FileViewerInput {
+  name?: string;
+  resourceUri?: string;
+}
+
 interface ToolPayload {
+  mode?: 'file_viewer';
   previewOrigin?: string;
   token?: string;
   files?: HtmlFileRecord[];
@@ -41,6 +47,7 @@ interface ToolPayload {
   currentPreviewUrl?: string;
   currentFingerprint?: string;
   file?: HtmlFileRecord | null;
+  fileViewer?: FileViewerInput;
   previewUrl?: string;
   fingerprint?: string;
   state?: PersistedState;
@@ -93,6 +100,7 @@ interface PendingSelectionState {
 const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 
 const els = {
+  toolbarBrowseRow: document.getElementById('toolbar-browse-row') as HTMLDivElement,
   drawerToggleBtn: document.getElementById('drawer-toggle-btn') as HTMLButtonElement,
   drawerCloseBtn: document.getElementById('drawer-close-btn') as HTMLButtonElement,
   drawerBackdrop: document.getElementById('drawer-backdrop') as HTMLDivElement,
@@ -185,6 +193,13 @@ const appState = {
   annotationDrawerScope: 'current' as 'current' | 'all',
   pendingReloadAfterCompose: false,
   hasReceivedInitialResult: false,
+  surfaceMode: 'aux_pane' as 'aux_pane' | 'file_viewer',
+  fileViewerMeta: null as {
+    name: string;
+    resourceUri: string;
+    inlineHtml: string;
+    resolvedPath: string;
+  } | null,
   hostCapabilities: undefined as McpUiHostCapabilities | undefined,
   annotations: {
     items: [] as AnnotationItem[],
@@ -197,7 +212,7 @@ const appState = {
 
 const pendingScrollWaiters = new Map<string, (pos: { x: number; y: number }) => void>();
 
-const app = new App({ name: 'Local HTML Preview', version: '2.0.0' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.1.0' }, {});
 
 function setStatus(text: string, tone: '' | 'error' | 'ok' = ''): void {
   els.statusChip.textContent = text;
@@ -952,8 +967,169 @@ function applyViewportLayout(): void {
   els.iframe.style.transform = scale < 0.999 ? `scale(${scale.toFixed(4)})` : 'none';
 }
 
+function decodeBase64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
+  const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+  const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(hashBuf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function extractTitleFromHtmlText(html: string, fallback: string): string {
+  const m = html.slice(0, 8192).match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  if (!m) return fallback;
+  const cleaned = m[1].replace(/\s+/g, ' ').trim();
+  return cleaned || fallback;
+}
+
+function applySurfaceChrome(): void {
+  const isFileViewer = appState.surfaceMode === 'file_viewer';
+  const hasDiskPath = !isFileViewer || Boolean(appState.fileViewerMeta?.resolvedPath);
+  els.toolbarBrowseRow.classList.toggle('hidden', isFileViewer);
+  els.copyPathBtn.classList.toggle('hidden', !hasDiskPath);
+  els.openExternalBtn.classList.toggle('hidden', !hasDiskPath);
+  els.autoReloadLabel.classList.toggle('hidden', !hasDiskPath);
+}
+
+async function loadFileViewerResource(
+  name: string,
+  resourceUri: string,
+  preserveScroll = false
+): Promise<void> {
+  appState.surfaceMode = 'file_viewer';
+  appState.fileViewerMeta = {
+    name: name || 'preview.html',
+    resourceUri,
+    inlineHtml: '',
+    resolvedPath: '',
+  };
+  applySurfaceChrome();
+  hideSelectionCapsule();
+
+  if (!resourceUri) {
+    els.emptyState.classList.remove('hidden');
+    setStatus('缺少文件资源 URI', 'error');
+    return;
+  }
+
+  try {
+    setStatus(`正在读取 ${name || 'HTML 文件'}...`);
+    appState.pendingScrollRestore = preserveScroll ? await captureIframeScrollAsync() : null;
+
+    const readRes = await app.readServerResource({ uri: resourceUri });
+    const first = readRes.contents?.[0];
+    if (!first) {
+      throw new Error('宿主未返回文件内容');
+    }
+
+    let bytes: Uint8Array;
+    let htmlText: string;
+    if ('blob' in first && typeof first.blob === 'string') {
+      bytes = decodeBase64ToBytes(first.blob);
+      htmlText = new TextDecoder('utf-8').decode(bytes);
+    } else if ('text' in first && typeof first.text === 'string') {
+      htmlText = first.text;
+      bytes = new TextEncoder().encode(htmlText);
+    } else {
+      throw new Error('不支持的文件内容格式');
+    }
+
+    const displayName = name || resourceUri.split('/').pop() || 'preview.html';
+    const sha256 = await computeSha256Hex(bytes);
+    const resolved = await callAppTool<{
+      matched: boolean;
+      previewOrigin?: string;
+      token?: string;
+      file?: HtmlFileRecord | null;
+      previewUrl?: string;
+      fingerprint?: string;
+      state?: PersistedState;
+    }>('app_resolve_file_by_content', {
+      fileName: displayName,
+      sha256,
+      byteLength: bytes.byteLength,
+    });
+
+    if (resolved.matched && resolved.file && resolved.previewUrl) {
+      if (resolved.previewOrigin) appState.previewOrigin = resolved.previewOrigin;
+      if (resolved.token) appState.token = resolved.token;
+      if (resolved.state) appState.persistedState = resolved.state;
+
+      appState.fileViewerMeta.resolvedPath = resolved.file.path;
+      appState.currentFile = resolved.file;
+      appState.currentPreviewUrl = resolved.previewUrl;
+      appState.currentFingerprint = resolved.fingerprint || '';
+      applySurfaceChrome();
+
+      els.emptyState.classList.add('hidden');
+      els.iframe.src = buildIframeSrc(appState.currentPreviewUrl);
+      renderAnnotationDrawer();
+      applyViewportLayout();
+      if (appState.viewMode === 'source') {
+        await loadSourceForCurrentFile();
+      }
+      setStatus(`已加载 · ${resolved.file.relPath || displayName}（划词按 C 批注 / ⌘L 引用）`);
+      return;
+    }
+
+    const staged = await callAppTool<{
+      previewOrigin?: string;
+      token?: string;
+      previewUrl: string;
+    }>('app_stage_inline_html', {
+      html: htmlText,
+      fileName: displayName,
+    });
+
+    if (staged.previewOrigin) appState.previewOrigin = staged.previewOrigin;
+    if (staged.token) appState.token = staged.token;
+
+    appState.fileViewerMeta.inlineHtml = htmlText;
+    appState.currentFile = {
+      path: displayName,
+      root: '',
+      relPath: displayName,
+      name: displayName,
+      dirGroup: '.',
+      title: extractTitleFromHtmlText(htmlText, displayName),
+      size: bytes.byteLength,
+      mtimeMs: Date.now(),
+      priority: 0,
+      mountId: '',
+      previewUrl: staged.previewUrl,
+    };
+    appState.currentPreviewUrl = staged.previewUrl;
+    appState.currentFingerprint = '';
+    applySurfaceChrome();
+
+    els.emptyState.classList.add('hidden');
+    els.iframe.src = buildIframeSrc(staged.previewUrl);
+    renderAnnotationDrawer();
+    applyViewportLayout();
+    if (appState.viewMode === 'source') {
+      await loadSourceForCurrentFile();
+    }
+    setStatus(`已加载 · ${displayName}（单文件预览，划词按 C 批注 / ⌘L 引用）`);
+  } catch (err) {
+    setStatus(err instanceof Error ? err.message : String(err), 'error');
+  }
+}
+
 async function loadSourceForCurrentFile(): Promise<void> {
   if (!appState.currentFile) return;
+  if (appState.surfaceMode === 'file_viewer' && appState.fileViewerMeta && !appState.fileViewerMeta.resolvedPath) {
+    els.sourcePathLabel.textContent = appState.fileViewerMeta.name;
+    els.sourceSizeLabel.textContent = formatBytes(new TextEncoder().encode(appState.fileViewerMeta.inlineHtml).byteLength);
+    els.sourceCode.textContent = appState.fileViewerMeta.inlineHtml;
+    return;
+  }
   try {
     const data = await callAppTool<{ filePath: string; content: string; size: number; truncated: boolean }>(
       'app_get_source',
@@ -1037,14 +1213,23 @@ function applyPayloadFromServer(data: ToolPayload): void {
   appState.hasReceivedInitialResult = true;
   if (data.previewOrigin) appState.previewOrigin = data.previewOrigin;
   if (data.token) appState.token = data.token;
-  if (Array.isArray(data.files)) appState.files = data.files;
-  if (Array.isArray(data.roots)) appState.roots = data.roots;
   if (data.state) {
     appState.persistedState = data.state;
   }
-
   els.autoReloadCheckbox.checked = Boolean(appState.persistedState.autoReload);
   els.autoReloadLabel.classList.toggle('on', Boolean(appState.persistedState.autoReload));
+
+  if (data.mode === 'file_viewer' && data.fileViewer) {
+    void loadFileViewerResource(data.fileViewer.name || '', data.fileViewer.resourceUri || '');
+    return;
+  }
+
+  appState.surfaceMode = 'aux_pane';
+  appState.fileViewerMeta = null;
+  applySurfaceChrome();
+
+  if (Array.isArray(data.files)) appState.files = data.files;
+  if (Array.isArray(data.roots)) appState.roots = data.roots;
 
   const targetFile = data.currentFile ?? data.directFile ?? null;
   if (targetFile && (data.currentPreviewUrl || targetFile.previewUrl)) {
@@ -1131,7 +1316,13 @@ function inspectSourceSelection(): void {
 }
 
 // 1. 先注册 MCP App 生命周期回调（必须在 connect() 之前）
-app.ontoolinput = () => {
+app.ontoolinput = (params) => {
+  const args = params?.arguments as { file?: FileViewerInput } | undefined;
+  if (args?.file?.resourceUri || args?.file?.name) {
+    appState.hasReceivedInitialResult = true;
+    setStatus(`正在读取 ${args.file.name || 'HTML 文件'}...`);
+    return;
+  }
   setStatus('正在加载预览...');
 };
 
@@ -1398,6 +1589,10 @@ els.autoReloadCheckbox.addEventListener('change', async (e) => {
 });
 
 els.reloadBtn.addEventListener('click', () => {
+  if (appState.surfaceMode === 'file_viewer' && appState.fileViewerMeta && !appState.fileViewerMeta.resolvedPath) {
+    void loadFileViewerResource(appState.fileViewerMeta.name, appState.fileViewerMeta.resourceUri, true);
+    return;
+  }
   if (appState.currentFile) {
     void openHtmlFile(appState.currentFile.path, true);
   } else {
@@ -1490,7 +1685,8 @@ setInterval(async () => {
     document.hidden ||
     statPolling ||
     !appState.persistedState.autoReload ||
-    !appState.currentFile?.path
+    !appState.currentFile?.path ||
+    (appState.surfaceMode === 'file_viewer' && !appState.fileViewerMeta?.resolvedPath)
   ) {
     return;
   }

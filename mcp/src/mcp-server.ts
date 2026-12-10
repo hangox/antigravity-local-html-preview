@@ -12,12 +12,14 @@ import {
 } from '@modelcontextprotocol/ext-apps/server';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
+  MAX_INLINE_HTML_BYTES,
   MAX_RECENT_FILES,
   MAX_RECENT_ROOTS,
   enrichFileWithMount,
@@ -44,7 +46,7 @@ import {
 } from './scanner.ts';
 
 const SERVER_NAME = 'local-html-preview';
-const SERVER_VERSION = '2.0.0';
+const SERVER_VERSION = '2.1.0';
 const APP_URI = 'ui://local-html-preview/app.html';
 const MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 
@@ -439,7 +441,148 @@ export async function createPreviewMcpRuntime(
     },
   };
 
+  // 2.5 注册自定义 HTML 文件查看器入口（点击 .html / .htm 文件链接时由宿主调用，对模型隐藏）
+  registerAppTool(
+    server,
+    'view_html_file',
+    {
+      title: 'Local HTML Preview',
+      description: '在 Antigravity 文件标签页中直接渲染预览本地 .html / .htm 文件，并支持 Comment (C) / Quote (⌘L) 批注',
+      inputSchema: z.object({
+        file: z
+          .object({
+            name: z.string().optional(),
+            resourceUri: z.string().optional(),
+          })
+          .optional(),
+      }),
+      _meta: {
+        ui: { resourceUri: APP_URI },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            {
+              type: 'file',
+              title: 'Local HTML Preview',
+              extensions: ['.html', '.htm'],
+            },
+          ],
+        },
+      },
+    },
+    async (args) => {
+      const fileName = args?.file?.name || '';
+      const resourceUri = args?.file?.resourceUri || '';
+      return {
+        content: [
+          {
+            type: 'text',
+            text: fileName
+              ? `已在 Local HTML Preview 文件查看器打开：${fileName}`
+              : '已在 Local HTML Preview 文件查看器打开 HTML 文件',
+          },
+        ],
+        structuredContent: {
+          mode: 'file_viewer',
+          previewOrigin: previewHttp.origin,
+          token: previewHttp.token,
+          fileViewer: {
+            name: fileName,
+            resourceUri,
+          },
+          state,
+        },
+      };
+    }
+  );
+
   // 3. 注册 App-only 工具集
+  registerAppTool(
+    server,
+    'app_resolve_file_by_content',
+    {
+      title: 'Resolve Workspace HTML By Content',
+      description: '按文件名、字节大小与 SHA-256 指纹匹配工作区内的本地 HTML 文件以挂载完整相对资源站点',
+      inputSchema: z.object({
+        fileName: z.string(),
+        sha256: z.string(),
+        byteLength: z.number().int().nonnegative(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const targetName = basename(args.fileName);
+      const targetHash = args.sha256.toLowerCase();
+      const targetSize = args.byteLength;
+      if (targetSize > MAX_INLINE_HTML_BYTES || !/^[a-f0-9]{64}$/.test(targetHash)) {
+        return {
+          content: [{ type: 'text', text: 'unmatched' }],
+          structuredContent: { matched: false },
+        };
+      }
+
+      const knownRoots = await collectKnownRoots();
+      const scanned = scanHtmlFiles(knownRoots);
+      const candidates = scanned.filter((item) => item.name === targetName && item.size === targetSize);
+
+      for (const hit of candidates) {
+        try {
+          const buf = readFileSync(hit.path);
+          if (buf.byteLength !== targetSize) continue;
+          const digest = createHash('sha256').update(buf).digest('hex');
+          if (digest === targetHash) {
+            const opened = await openHtmlRecord(hit.path, knownRoots);
+            return {
+              content: [{ type: 'text', text: `matched:${hit.path}` }],
+              structuredContent: {
+                matched: true,
+                previewOrigin: previewHttp.origin,
+                token: previewHttp.token,
+                file: opened.file,
+                previewUrl: opened.previewUrl,
+                fingerprint: opened.fingerprint,
+                state,
+              },
+            };
+          }
+        } catch {
+          // 忽略单个候选文件读取失败
+        }
+      }
+
+      return {
+        content: [{ type: 'text', text: 'unmatched' }],
+        structuredContent: { matched: false },
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'app_stage_inline_html',
+    {
+      title: 'Stage Inline HTML Content',
+      description: '将文件查看器读取的单文件 HTML 暂存到本地安全内存预览槽位',
+      inputSchema: z.object({
+        html: z.string(),
+        fileName: z.string().optional(),
+      }),
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      if (Buffer.byteLength(args.html, 'utf-8') > MAX_INLINE_HTML_BYTES) {
+        throw new Error('HTML 内容超过 10 MiB 限制');
+      }
+      const previewUrl = previewHttp.stageInlineHtml(args.html);
+      return {
+        content: [{ type: 'text', text: previewUrl }],
+        structuredContent: {
+          previewOrigin: previewHttp.origin,
+          token: previewHttp.token,
+          previewUrl,
+        },
+      };
+    }
+  );
   registerAppTool(
     server,
     'app_scan_html',
