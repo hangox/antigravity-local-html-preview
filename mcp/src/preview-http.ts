@@ -423,6 +423,11 @@ export async function startPreviewHttpServer(options: PreviewHttpOptions = {}): 
         res.end('禁止跨越挂载根目录访问路径');
         return;
       }
+      if (decoded === '.system_generated') {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('禁止访问内部日志目录');
+        return;
+      }
       decodedSegments.push(decoded);
     }
 

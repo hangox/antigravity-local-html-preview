@@ -3,25 +3,43 @@ var __getProtoOf = Object.getPrototypeOf;
 var __defProp = Object.defineProperty;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
+function __accessProp(key) {
+  return this[key];
+}
+var __toESMCache_node;
+var __toESMCache_esm;
 var __toESM = (mod, isNodeMode, target) => {
+  var canCache = mod != null && typeof mod === "object";
+  if (canCache) {
+    var cache = isNodeMode ? __toESMCache_node ??= new WeakMap : __toESMCache_esm ??= new WeakMap;
+    var cached = cache.get(mod);
+    if (cached)
+      return cached;
+  }
   target = mod != null ? __create(__getProtoOf(mod)) : {};
   const to = isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target;
   for (let key of __getOwnPropNames(mod))
     if (!__hasOwnProp.call(to, key))
       __defProp(to, key, {
-        get: () => mod[key],
+        get: __accessProp.bind(mod, key),
         enumerable: true
       });
+  if (canCache)
+    cache.set(mod, to);
   return to;
 };
 var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
 var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, {
       get: all[name],
       enumerable: true,
       configurable: true,
-      set: (newValue) => all[name] = () => newValue
+      set: __exportSetter.bind(all, name)
     });
 };
 
@@ -6753,7 +6771,7 @@ var require_formats = __commonJS((exports) => {
   }
   var TIME = /^(\d\d):(\d\d):(\d\d(?:\.\d+)?)(z|([+-])(\d\d)(?::?(\d\d))?)?$/i;
   function getTime(strictTimeZone) {
-    return function time(str) {
+    return function time3(str) {
       const matches = TIME.exec(str);
       if (!matches)
         return false;
@@ -26345,7 +26363,7 @@ function finalize(ctx, schema) {
     result.$schema = "http://json-schema.org/draft-07/schema#";
   } else if (ctx.target === "draft-04") {
     result.$schema = "http://json-schema.org/draft-04/schema#";
-  } else if (ctx.target === "openapi-3.0") {} else {}
+  } else if (ctx.target === "openapi-3.0") {}
   if (ctx.external?.uri) {
     const id = ctx.external.registry.get(schema)?.id;
     if (!id)
@@ -34893,7 +34911,7 @@ class StdioServerTransport {
 import { createHash as createHash2 } from "node:crypto";
 import { existsSync as existsSync3, readFileSync as readFileSync3, statSync as statSync3 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename3, dirname as dirname3, join as join3, resolve as resolve3 } from "node:path";
+import { basename as basename3, dirname as dirname3, join as join3, relative as relative2, resolve as resolve3, sep as sep2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/preview-http.ts
@@ -35774,7 +35792,11 @@ var IGNORED_DIR_NAMES = new Set([
   "build",
   ".stversions",
   "local_cache",
-  ".specstory"
+  ".specstory",
+  ".system_generated",
+  ".user_uploaded",
+  "browser_sandbox",
+  "tempmediaStorage"
 ]);
 function getBlockedPaths() {
   const home = homedir();
@@ -35928,7 +35950,7 @@ function computeHtmlPriority(absPath) {
   if (norm.includes("/output/design/") || norm.endsWith("/output/design")) {
     return 100;
   }
-  if (norm.includes("/output/qa-reports/") || norm.includes("/qa-reports/")) {
+  if (norm.includes("/output/qa-reports/") || norm.includes("/qa-reports/") || norm.includes("/qa-report/")) {
     return 90;
   }
   if (norm.includes("/design/")) {
@@ -36062,7 +36084,7 @@ function scanHtmlFiles(rawInputs, options = {}) {
     return a.relPath.localeCompare(b.relPath);
   }).slice(0, maxResults);
 }
-var WATCH_SUBDIRS = ["images", "assets", "css", "js"];
+var WATCH_SUBDIRS = ["images", "img", "screenshots", "qa-shots", "assets", "css", "js", "media", "static"];
 function computePreviewFingerprint(htmlPath) {
   if (!isPathAllowed(htmlPath)) {
     return { exists: false, mtimeMs: 0, fingerprint: "forbidden" };
@@ -36119,6 +36141,128 @@ function computePreviewFingerprint(htmlPath) {
   } catch {
     return { exists: false, mtimeMs: 0, fingerprint: "missing" };
   }
+}
+function findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize, maxDepth = 5) {
+  const MAX_HITS = 200;
+  if (!brainDir || !targetName || targetSize < 0) {
+    return [];
+  }
+  const absBrainDir = resolve(brainDir);
+  if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
+    return [];
+  }
+  try {
+    if (!statSync(absBrainDir).isDirectory()) {
+      return [];
+    }
+  } catch {
+    return [];
+  }
+  let topEntries;
+  try {
+    topEntries = readdirSync(absBrainDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const convDirs = [];
+  for (const entry of topEntries) {
+    if (IGNORED_DIR_NAMES.has(entry.name)) {
+      continue;
+    }
+    const convPath = join(absBrainDir, entry.name);
+    if (!isPathAllowed(convPath)) {
+      continue;
+    }
+    try {
+      if (entry.isSymbolicLink()) {
+        if (!isPathInsideRoot(convPath, absBrainDir)) {
+          continue;
+        }
+        const st = statSync(convPath);
+        if (st.isDirectory()) {
+          convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+        }
+      } else if (entry.isDirectory()) {
+        const st = statSync(convPath);
+        convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+      }
+    } catch {}
+  }
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const hits = [];
+  const seenFiles = new Set;
+  const visitedDirs = new Set;
+  const walkConvDir = (dirPath, convRoot, depth) => {
+    if (depth > maxDepth || hits.length >= MAX_HITS) {
+      return;
+    }
+    if (!isPathAllowed(dirPath)) {
+      return;
+    }
+    const realDir = resolveRealPathSafely(dirPath);
+    if (visitedDirs.has(realDir)) {
+      return;
+    }
+    visitedDirs.add(realDir);
+    let entries;
+    try {
+      entries = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (hits.length >= MAX_HITS) {
+        break;
+      }
+      const entryPath = join(dirPath, entry.name);
+      if (entry.isSymbolicLink()) {
+        try {
+          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, convRoot)) {
+            continue;
+          }
+          const st = statSync(entryPath);
+          if (st.isDirectory()) {
+            if (!IGNORED_DIR_NAMES.has(entry.name)) {
+              walkConvDir(entryPath, convRoot, depth + 1);
+            }
+          } else if (st.isFile() && entry.name === targetName && st.size === targetSize) {
+            const realFile = resolveRealPathSafely(entryPath);
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              hits.push(entryPath);
+            }
+          }
+        } catch {}
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIR_NAMES.has(entry.name)) {
+          walkConvDir(entryPath, convRoot, depth + 1);
+        }
+      } else if (entry.isFile() && entry.name === targetName) {
+        try {
+          if (!isPathAllowed(entryPath)) {
+            continue;
+          }
+          const st = statSync(entryPath);
+          if (st.isFile() && st.size === targetSize) {
+            const realFile = resolveRealPathSafely(entryPath);
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              hits.push(entryPath);
+            }
+          }
+        } catch {}
+      }
+    }
+  };
+  for (const conv of convDirs) {
+    if (hits.length >= MAX_HITS) {
+      break;
+    }
+    walkConvDir(conv.path, conv.path, 0);
+  }
+  return hits;
 }
 function readHtmlSourceSafely(filePath, maxBytes = 2 * 1024 * 1024) {
   if (!isPathAllowed(filePath)) {
@@ -36442,6 +36586,11 @@ async function startPreviewHttpServer(options = {}) {
         res.end("禁止跨越挂载根目录访问路径");
         return;
       }
+      if (decoded === ".system_generated") {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("禁止访问内部日志目录");
+        return;
+      }
       decodedSegments.push(decoded);
     }
     let targetPath = decodedSegments.length > 0 ? join2(mount.realRoot, ...decodedSegments) : mount.realRoot;
@@ -36592,7 +36741,7 @@ async function startPreviewHttpServer(options = {}) {
 
 // src/mcp-server.ts
 var SERVER_NAME = "local-html-preview";
-var SERVER_VERSION = "2.2.0";
+var SERVER_VERSION = "2.2.1";
 var APP_URI = "ui://local-html-preview/app.html";
 var MAX_SOURCE_BYTES = Math.floor(1.5 * 1024 * 1024);
 function parseDataDirArg(argv) {
@@ -36628,8 +36777,53 @@ function resolveUiHtmlPath() {
   }
   return join3(currentDir, "..", "dist", "ui.html");
 }
+function verifyFileContentMatches(filePath, targetSize, targetHash) {
+  if (!isPathAllowed(filePath) || !existsSync3(filePath)) {
+    return null;
+  }
+  try {
+    const st = statSync3(filePath);
+    if (!st.isFile() || st.size !== targetSize) {
+      return null;
+    }
+    const buf = readFileSync3(filePath);
+    if (buf.byteLength !== targetSize) {
+      return null;
+    }
+    const digest = createHash2("sha256").update(buf).digest("hex");
+    return digest === targetHash ? buf : null;
+  } catch {
+    return null;
+  }
+}
+function hasParentRelativeAssetRef(htmlBuf) {
+  const htmlText = htmlBuf.toString("utf-8");
+  return /(?:src|href|poster)\s*=\s*["']\.\.\//i.test(htmlText) || /url\(\s*["']?\.\.\//i.test(htmlText);
+}
+function resolveBrainMountRoot(hitPath, rootBrainDir, htmlBuf) {
+  const fallbackDir = dirname3(hitPath);
+  if (!rootBrainDir || !hasParentRelativeAssetRef(htmlBuf)) {
+    return fallbackDir;
+  }
+  const realBrain = resolveRealPathSafely(rootBrainDir);
+  const realHit = resolveRealPathSafely(hitPath);
+  const rel = relative2(realBrain, realHit);
+  if (!rel || rel === ".." || rel.startsWith(`..${sep2}`) || isAbsolutePath(rel)) {
+    return fallbackDir;
+  }
+  const firstSegment = rel.split(sep2).find((seg) => seg.length > 0);
+  if (!firstSegment) {
+    return fallbackDir;
+  }
+  const convRoot = join3(resolve3(rootBrainDir), firstSegment);
+  return isPathInsideRoot(hitPath, convRoot) ? convRoot : fallbackDir;
+}
+function isAbsolutePath(p) {
+  return p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p);
+}
 async function createPreviewMcpRuntime(options = {}) {
   const dataDir = options.dataDir ?? join3(homedir3(), ".gemini", "antigravity", "plugin_data", "local-html-preview");
+  const brainDir = options.brainDir ?? (process.env.LHP_BRAIN_DIR?.trim() || join3(homedir3(), ".gemini", "antigravity", "brain"));
   const statePath = join3(dataDir, "state.json");
   const uiHtmlPath = options.uiHtmlPath ?? resolveUiHtmlPath();
   const openExternal = options.openExternalFn ?? openInExternalBrowser;
@@ -36922,11 +37116,12 @@ async function createPreviewMcpRuntime(options = {}) {
   });
   j(server, "app_resolve_file_by_content", {
     title: "Resolve Workspace HTML By Content",
-    description: "按文件名、字节大小与 SHA-256 指纹匹配工作区内的本地 HTML 文件以挂载完整相对资源站点",
+    description: "按文件 URI、最近记录、工作区与对话产物目录逐层匹配本地 HTML 文件以挂载完整相对资源站点",
     inputSchema: exports_external.object({
       fileName: exports_external.string(),
       sha256: exports_external.string(),
-      byteLength: exports_external.number().int().nonnegative()
+      byteLength: exports_external.number().int().nonnegative(),
+      resourceUri: exports_external.string().optional()
     }),
     _meta: APP_ONLY_META
   }, async (args) => {
@@ -36939,31 +37134,83 @@ async function createPreviewMcpRuntime(options = {}) {
         structuredContent: { matched: false }
       };
     }
-    const knownRoots = await collectKnownRoots();
-    const scanned = scanHtmlFiles(knownRoots);
-    const candidates = scanned.filter((item) => item.name === targetName && item.size === targetSize);
-    for (const hit of candidates) {
-      try {
-        const buf = readFileSync3(hit.path);
-        if (buf.byteLength !== targetSize)
-          continue;
-        const digest = createHash2("sha256").update(buf).digest("hex");
-        if (digest === targetHash) {
-          const opened = await openHtmlRecord(hit.path, knownRoots);
-          return {
-            content: [{ type: "text", text: `matched:${hit.path}` }],
-            structuredContent: {
-              matched: true,
-              previewOrigin: previewHttp.origin,
-              token: previewHttp.token,
-              file: opened.file,
-              previewUrl: opened.previewUrl,
-              fingerprint: opened.fingerprint,
-              state
-            }
-          };
+    const checkedPaths = new Set;
+    let cachedKnownRoots = null;
+    const getKnownRoots = async () => {
+      if (!cachedKnownRoots) {
+        cachedKnownRoots = await collectKnownRoots();
+      }
+      return cachedKnownRoots;
+    };
+    const tryMatchAndOpen = async (candidatePath, candidateRoots) => {
+      const absCandidate = resolve3(candidatePath);
+      const realKey = resolveRealPathSafely(absCandidate);
+      if (checkedPaths.has(realKey)) {
+        return null;
+      }
+      checkedPaths.add(realKey);
+      const matchedBuf = verifyFileContentMatches(absCandidate, targetSize, targetHash);
+      if (!matchedBuf) {
+        return null;
+      }
+      const inBrain = Boolean(brainDir && isPathInsideRoot(absCandidate, brainDir));
+      const mountRoots = inBrain ? [resolveBrainMountRoot(absCandidate, brainDir, matchedBuf)] : candidateRoots ?? await getKnownRoots();
+      const opened = await openHtmlRecord(absCandidate, mountRoots);
+      return {
+        content: [{ type: "text", text: `matched:${absCandidate}` }],
+        structuredContent: {
+          matched: true,
+          previewOrigin: previewHttp.origin,
+          token: previewHttp.token,
+          file: opened.file,
+          previewUrl: opened.previewUrl,
+          fingerprint: opened.fingerprint,
+          state
         }
-      } catch {}
+      };
+    };
+    if (typeof args.resourceUri === "string" && args.resourceUri.trim()) {
+      const uriPath = resolveInputPath(args.resourceUri);
+      if (uriPath && isHtmlFilename(uriPath)) {
+        const hit = await tryMatchAndOpen(uriPath);
+        if (hit)
+          return hit;
+      }
+    }
+    const recentCandidates = [state.lastFile, ...state.recentFiles].filter((item) => typeof item === "string" && item.trim().length > 0);
+    for (const recentFile of recentCandidates) {
+      if (basename3(recentFile) === targetName) {
+        const hit = await tryMatchAndOpen(recentFile);
+        if (hit)
+          return hit;
+      }
+    }
+    const checkedDirs = new Set;
+    for (const recentFile of recentCandidates) {
+      const dir = dirname3(recentFile);
+      if (!dir || checkedDirs.has(dir))
+        continue;
+      checkedDirs.add(dir);
+      const siblingPath = join3(dir, targetName);
+      const hit = await tryMatchAndOpen(siblingPath);
+      if (hit)
+        return hit;
+    }
+    const knownRoots = await getKnownRoots();
+    const scanned = scanHtmlFiles(knownRoots);
+    const workspaceCandidates = scanned.filter((item) => item.name === targetName && item.size === targetSize);
+    for (const item of workspaceCandidates) {
+      const hit = await tryMatchAndOpen(item.path, knownRoots);
+      if (hit)
+        return hit;
+    }
+    if (brainDir) {
+      const brainCandidates = findHtmlCandidatesInBrainDir(brainDir, targetName, targetSize);
+      for (const candidate of brainCandidates) {
+        const hit = await tryMatchAndOpen(candidate, []);
+        if (hit)
+          return hit;
+      }
     }
     return {
       content: [{ type: "text", text: "unmatched" }],

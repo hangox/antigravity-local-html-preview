@@ -48,6 +48,10 @@ export const IGNORED_DIR_NAMES = new Set<string>([
   '.stversions',
   'local_cache',
   '.specstory',
+  '.system_generated',
+  '.user_uploaded',
+  'browser_sandbox',
+  'tempmediaStorage',
 ]);
 
 /** 禁止读取与暴露的敏感路径列表 */
@@ -248,7 +252,7 @@ export function computeHtmlPriority(absPath: string): number {
   if (norm.includes('/output/design/') || norm.endsWith('/output/design')) {
     return 100;
   }
-  if (norm.includes('/output/qa-reports/') || norm.includes('/qa-reports/')) {
+  if (norm.includes('/output/qa-reports/') || norm.includes('/qa-reports/') || norm.includes('/qa-report/')) {
     return 90;
   }
   if (norm.includes('/design/')) {
@@ -426,7 +430,7 @@ export interface PreviewFingerprint {
 }
 
 /** 常用静态资源子目录名，热刷新时一并纳入变更探测 */
-const WATCH_SUBDIRS = ['images', 'assets', 'css', 'js'];
+const WATCH_SUBDIRS = ['images', 'img', 'screenshots', 'qa-shots', 'assets', 'css', 'js', 'media', 'static'];
 
 /**
  * 计算 HTML 文件及其同目录和常用资源子目录的变更指纹，用于前端热刷新判定
@@ -495,6 +499,154 @@ export function computePreviewFingerprint(htmlPath: string): PreviewFingerprint 
   } catch {
     return { exists: false, mtimeMs: 0, fingerprint: 'missing' };
   }
+}
+
+/**
+ * 在 Antigravity 对话产物目录（brain）中按文件名与字节大小快速查找候选 HTML 文件。
+ * 一级会话目录按 mtime 降序排列，确保最近活跃对话优先命中。
+ */
+export function findHtmlCandidatesInBrainDir(
+  brainDir: string,
+  targetName: string,
+  targetSize: number,
+  maxDepth = 5
+): string[] {
+  const MAX_HITS = 200;
+  if (!brainDir || !targetName || targetSize < 0) {
+    return [];
+  }
+  const absBrainDir = resolve(brainDir);
+  if (!isPathAllowed(absBrainDir) || !existsSync(absBrainDir)) {
+    return [];
+  }
+  try {
+    if (!statSync(absBrainDir).isDirectory()) {
+      return [];
+    }
+  } catch {
+    return [];
+  }
+
+  let topEntries;
+  try {
+    topEntries = readdirSync(absBrainDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const convDirs: Array<{ path: string; mtimeMs: number }> = [];
+  for (const entry of topEntries) {
+    if (IGNORED_DIR_NAMES.has(entry.name)) {
+      continue;
+    }
+    const convPath = join(absBrainDir, entry.name);
+    if (!isPathAllowed(convPath)) {
+      continue;
+    }
+    try {
+      if (entry.isSymbolicLink()) {
+        if (!isPathInsideRoot(convPath, absBrainDir)) {
+          continue;
+        }
+        const st = statSync(convPath);
+        if (st.isDirectory()) {
+          convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+        }
+      } else if (entry.isDirectory()) {
+        const st = statSync(convPath);
+        convDirs.push({ path: convPath, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // 忽略无法访问的一级会话目录
+    }
+  }
+
+  convDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const hits: string[] = [];
+  const seenFiles = new Set<string>();
+  const visitedDirs = new Set<string>();
+
+  const walkConvDir = (dirPath: string, convRoot: string, depth: number): void => {
+    if (depth > maxDepth || hits.length >= MAX_HITS) {
+      return;
+    }
+    if (!isPathAllowed(dirPath)) {
+      return;
+    }
+    const realDir = resolveRealPathSafely(dirPath);
+    if (visitedDirs.has(realDir)) {
+      return;
+    }
+    visitedDirs.add(realDir);
+
+    let entries;
+    try {
+      entries = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (hits.length >= MAX_HITS) {
+        break;
+      }
+      const entryPath = join(dirPath, entry.name);
+      if (entry.isSymbolicLink()) {
+        try {
+          if (!isPathAllowed(entryPath) || !isPathInsideRoot(entryPath, convRoot)) {
+            continue;
+          }
+          const st = statSync(entryPath);
+          if (st.isDirectory()) {
+            if (!IGNORED_DIR_NAMES.has(entry.name)) {
+              walkConvDir(entryPath, convRoot, depth + 1);
+            }
+          } else if (st.isFile() && entry.name === targetName && st.size === targetSize) {
+            const realFile = resolveRealPathSafely(entryPath);
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              hits.push(entryPath);
+            }
+          }
+        } catch {
+          // 忽略损坏的符号链接
+        }
+        continue;
+      }
+
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIR_NAMES.has(entry.name)) {
+          walkConvDir(entryPath, convRoot, depth + 1);
+        }
+      } else if (entry.isFile() && entry.name === targetName) {
+        try {
+          if (!isPathAllowed(entryPath)) {
+            continue;
+          }
+          const st = statSync(entryPath);
+          if (st.isFile() && st.size === targetSize) {
+            const realFile = resolveRealPathSafely(entryPath);
+            if (!seenFiles.has(realFile)) {
+              seenFiles.add(realFile);
+              hits.push(entryPath);
+            }
+          }
+        } catch {
+          // 忽略无法 stat 的文件
+        }
+      }
+    }
+  };
+
+  for (const conv of convDirs) {
+    if (hits.length >= MAX_HITS) {
+      break;
+    }
+    walkConvDir(conv.path, conv.path, 0);
+  }
+
+  return hits;
 }
 
 /** 构造安全的 UTF-8 源码读取结果 */

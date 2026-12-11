@@ -7,14 +7,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { request as httpRequest } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   appendTokenToRelativeUrl,
   injectPreviewAnnotationBridge,
   injectPreviewLayoutGuard,
   injectPreviewTokenAndBridge,
 } from './html-rewriter.ts';
-import { isPathAllowed, isPathInsideRoot, scanHtmlFiles } from './scanner.ts';
+import {
+  computeHtmlPriority,
+  computePreviewFingerprint,
+  isPathAllowed,
+  isPathInsideRoot,
+  scanHtmlFiles,
+} from './scanner.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_ROOT = resolve(__dirname, '..');
@@ -100,6 +106,25 @@ describe('HTML 重写与桥接注入单元测试', () => {
     expect(isPathAllowed(join(homedir(), '.gemini', 'oauth_creds.json'))).toBe(false);
     expect(isPathInsideRoot('/tmp/root/../../etc/passwd', '/tmp/root')).toBe(false);
     expect(isPathInsideRoot('/tmp/root/sub/a.html', '/tmp/root')).toBe(true);
+  });
+
+  test('computePreviewFingerprint 检测 screenshots 子目录变更且优先级识别 /qa-report/', () => {
+    const dir = createTempDir('lhp-fp-');
+    const reportDir = join(dir, 'qa-report');
+    const shotsDir = join(reportDir, 'screenshots');
+    mkdirSync(shotsDir, { recursive: true });
+    const htmlPath = join(reportDir, 'index.html');
+    writeFileSync(htmlPath, '<title>QA</title><img src="screenshots/a.png" />');
+    writeFileSync(join(shotsDir, 'a.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    expect(computeHtmlPriority(htmlPath)).toBe(90);
+    const fp1 = computePreviewFingerprint(htmlPath);
+    expect(fp1.exists).toBe(true);
+
+    writeFileSync(join(shotsDir, 'b.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+    const fp2 = computePreviewFingerprint(htmlPath);
+    expect(fp2.exists).toBe(true);
+    expect(fp2.fingerprint).not.toBe(fp1.fingerprint);
   });
 });
 
@@ -453,6 +478,182 @@ describe('dist/mcp-server.mjs 真实 stdio MCP 协议端到端测试', () => {
       expect(authInlineBody).toContain('单文件内联内容');
       expect(authInlineBody).toContain('data-lhp-layout-guard="1"');
       expect(authInlineBody).toContain('data-lhp-annotate="1"');
+    } finally {
+      await client.close();
+    }
+  });
+
+  test('非工作区 HTML（brain 对话产物、recentFiles 与 file:// URI）通过 app_resolve_file_by_content 挂载完整相对资源站点', async () => {
+    expect(existsSync(DIST_MCP_SERVER)).toBe(true);
+
+    const fakeBrainDir = createTempDir('lhp-brain-');
+    const dataDir = createTempDir('lhp-brain-data-');
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+    // 场景 1：brain/<conv-1>/qa-report/index.html 引用同级 screenshots/shot.png
+    const conv1ReportDir = join(fakeBrainDir, 'conv-1111', 'qa-report');
+    mkdirSync(join(conv1ReportDir, 'screenshots'), { recursive: true });
+    const conv1HtmlPath = join(conv1ReportDir, 'index.html');
+    writeFileSync(
+      conv1HtmlPath,
+      '<!doctype html><html><head><title>QA 1</title></head><body><img src="screenshots/shot.png" /></body></html>'
+    );
+    writeFileSync(join(conv1ReportDir, 'screenshots', 'shot.png'), pngBytes);
+
+    // 场景 2：brain/<conv-2>/qa-report/index.html 引用 ../qa-shots/shot.png，并存在 .system_generated/secret.txt
+    const conv2Dir = join(fakeBrainDir, 'conv-2222');
+    mkdirSync(join(conv2Dir, 'qa-report'), { recursive: true });
+    mkdirSync(join(conv2Dir, 'qa-shots'), { recursive: true });
+    mkdirSync(join(conv2Dir, '.system_generated'), { recursive: true });
+    const conv2HtmlPath = join(conv2Dir, 'qa-report', 'index.html');
+    writeFileSync(
+      conv2HtmlPath,
+      '<!doctype html><html><head><title>QA 2</title></head><body><img src="../qa-shots/shot.png" /></body></html>'
+    );
+    writeFileSync(join(conv2Dir, 'qa-shots', 'shot.png'), pngBytes);
+    writeFileSync(join(conv2Dir, '.system_generated', 'secret.txt'), 'TOP_SECRET');
+
+    // 场景 3：非工作区、非 brainDir 的任意目录文件，曾通过 preview_html({ filePath }) 打开
+    const externalDir = createTempDir('lhp-ext-');
+    mkdirSync(join(externalDir, 'assets'), { recursive: true });
+    const extHtmlPath = join(externalDir, 'report.html');
+    writeFileSync(
+      extHtmlPath,
+      '<!doctype html><html><head><title>Ext Report</title></head><body><img src="assets/demo.png" /></body></html>'
+    );
+    writeFileSync(join(externalDir, 'assets', 'demo.png'), pngBytes);
+
+    // 场景 4：未扫描、非 brainDir 的文件通过 resourceUri (file://) 直接命中
+    const uriDir = createTempDir('lhp-uri-');
+    mkdirSync(join(uriDir, 'assets'), { recursive: true });
+    const uriHtmlPath = join(uriDir, 'uri-page.html');
+    writeFileSync(
+      uriHtmlPath,
+      '<!doctype html><html><head><title>URI Page</title></head><body><img src="assets/pic.png" /></body></html>'
+    );
+    writeFileSync(join(uriDir, 'assets', 'pic.png'), pngBytes);
+
+    const transport = new StdioClientTransport({
+      command: 'node',
+      args: [DIST_MCP_SERVER, `--data-dir=${dataDir}`],
+      env: {
+        ...process.env,
+        LHP_BRAIN_DIR: fakeBrainDir,
+      },
+      stderr: 'pipe',
+    });
+
+    const client = new Client(
+      { name: 'lhp-brain-e2e-client', version: '1.0.0' },
+      { capabilities: {} }
+    );
+
+    await client.connect(transport);
+    try {
+      // 验证场景 1：brain 同级相对路径
+      const buf1 = readFileSync(conv1HtmlPath);
+      const sha1 = createHash('sha256').update(buf1).digest('hex');
+      const res1 = await client.callTool({
+        name: 'app_resolve_file_by_content',
+        arguments: { fileName: 'index.html', sha256: sha1, byteLength: buf1.byteLength },
+      });
+      expect(res1.isError).not.toBe(true);
+      const sc1 = res1.structuredContent as {
+        matched: boolean;
+        previewOrigin: string;
+        token: string;
+        file?: { path: string; mountId: string };
+        previewUrl?: string;
+        state?: { recentRoots: string[] };
+      };
+      expect(sc1.matched).toBe(true);
+      expect(sc1.file?.path).toBe(conv1HtmlPath);
+      expect(sc1.previewUrl).toMatch(/^\/site\/[a-f0-9]{12}\/index\.html$/);
+      expect(sc1.state?.recentRoots ?? []).not.toContain(fakeBrainDir);
+
+      const shot1Res = await fetch(
+        `${sc1.previewOrigin}/site/${sc1.file!.mountId}/screenshots/shot.png?token=${sc1.token}`
+      );
+      expect(shot1Res.status).toBe(200);
+      expect(shot1Res.headers.get('content-type')).toContain('image/png');
+
+      // 验证场景 2：brain 上级相对路径 ../qa-shots/ 并校验 .system_generated 403 防护
+      const buf2 = readFileSync(conv2HtmlPath);
+      const sha2 = createHash('sha256').update(buf2).digest('hex');
+      const res2 = await client.callTool({
+        name: 'app_resolve_file_by_content',
+        arguments: { fileName: 'index.html', sha256: sha2, byteLength: buf2.byteLength },
+      });
+      expect(res2.isError).not.toBe(true);
+      const sc2 = res2.structuredContent as {
+        matched: boolean;
+        previewOrigin: string;
+        token: string;
+        file?: { path: string; mountId: string };
+        previewUrl?: string;
+      };
+      expect(sc2.matched).toBe(true);
+      expect(sc2.file?.path).toBe(conv2HtmlPath);
+      expect(sc2.previewUrl).toMatch(/^\/site\/[a-f0-9]{12}\/qa-report\/index\.html$/);
+
+      const shot2Res = await fetch(
+        `${sc2.previewOrigin}/site/${sc2.file!.mountId}/qa-shots/shot.png?token=${sc2.token}`
+      );
+      expect(shot2Res.status).toBe(200);
+
+      const secretRes = await fetch(
+        `${sc2.previewOrigin}/site/${sc2.file!.mountId}/.system_generated/secret.txt?token=${sc2.token}`
+      );
+      expect(secretRes.status).toBe(403);
+
+      // 验证场景 3：通过 preview_html({ filePath }) 记入 recentFiles 后再次命中
+      await client.callTool({
+        name: 'preview_html',
+        arguments: { filePath: extHtmlPath },
+      });
+      const buf3 = readFileSync(extHtmlPath);
+      const sha3 = createHash('sha256').update(buf3).digest('hex');
+      const res3 = await client.callTool({
+        name: 'app_resolve_file_by_content',
+        arguments: { fileName: 'report.html', sha256: sha3, byteLength: buf3.byteLength },
+      });
+      const sc3 = res3.structuredContent as {
+        matched: boolean;
+        previewOrigin: string;
+        token: string;
+        file?: { path: string; mountId: string };
+      };
+      expect(sc3.matched).toBe(true);
+      expect(sc3.file?.path).toBe(extHtmlPath);
+      const asset3Res = await fetch(
+        `${sc3.previewOrigin}/site/${sc3.file!.mountId}/assets/demo.png?token=${sc3.token}`
+      );
+      expect(asset3Res.status).toBe(200);
+
+      // 验证场景 4：传入 file:// resourceUri 直接命中
+      const buf4 = readFileSync(uriHtmlPath);
+      const sha4 = createHash('sha256').update(buf4).digest('hex');
+      const res4 = await client.callTool({
+        name: 'app_resolve_file_by_content',
+        arguments: {
+          fileName: 'uri-page.html',
+          sha256: sha4,
+          byteLength: buf4.byteLength,
+          resourceUri: pathToFileURL(uriHtmlPath).href,
+        },
+      });
+      const sc4 = res4.structuredContent as {
+        matched: boolean;
+        previewOrigin: string;
+        token: string;
+        file?: { path: string; mountId: string };
+      };
+      expect(sc4.matched).toBe(true);
+      expect(sc4.file?.path).toBe(uriHtmlPath);
+      const asset4Res = await fetch(
+        `${sc4.previewOrigin}/site/${sc4.file!.mountId}/assets/pic.png?token=${sc4.token}`
+      );
+      expect(asset4Res.status).toBe(200);
     } finally {
       await client.close();
     }

@@ -217,7 +217,7 @@ const appState = {
 
 const pendingScrollWaiters = new Map<string, (pos: { x: number; y: number }) => void>();
 
-const app = new App({ name: 'Local HTML Preview', version: '2.2.0' }, {});
+const app = new App({ name: 'Local HTML Preview', version: '2.2.1' }, {});
 
 const sourceViewer = new SourceViewer({
   parent: els.sourceEditorHost,
@@ -1101,6 +1101,7 @@ async function loadFileViewerResource(
       fileName: displayName,
       sha256,
       byteLength: bytes.byteLength,
+      resourceUri,
     });
 
     if (resolved.matched && resolved.file && resolved.previewUrl) {
